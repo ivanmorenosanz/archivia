@@ -1,5 +1,6 @@
 import logging
 import asyncio
+import html
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import ApplicationBuilder, ContextTypes, CommandHandler, MessageHandler, CallbackQueryHandler, filters
 from config import BOT_TOKEN
@@ -55,15 +56,16 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             info_parts.append(ext)
         
         info_line = " · ".join(info_parts) if info_parts else ""
-        
+
+        esc_title = html.escape(title)
         if info_line:
-            response_text += f"{i+1}. *{title}* - {info_line}\n"
+            response_text += f"{i+1}. <b>{esc_title}</b> - {html.escape(info_line)}\n"
         else:
-            response_text += f"{i+1}. *{title}*\n"
+            response_text += f"{i+1}. <b>{esc_title}</b>\n"
         keyboard.append([InlineKeyboardButton(f"⬇️ {i+1}", callback_data=f"dl_{book['md5']}")])
 
     reply_markup = InlineKeyboardMarkup(keyboard)
-    await update.message.reply_text(response_text, parse_mode='Markdown', reply_markup=reply_markup)
+    await update.message.reply_text(response_text, parse_mode='HTML', reply_markup=reply_markup)
 
 async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -85,16 +87,16 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
             
         # Format links
-        text = "⬇️ **Download Links:**\n\n"
-        
+        text = "⬇️ <b>Download Links:</b>\n\n"
+
         if links:
-            text += "**Slow Partner Servers:** (Waitlist/Verification)\n"
+            text += "<b>Slow Partner Servers:</b> (Waitlist/Verification)\n"
             for name, url in links.items():
-                text += f"- [{name}]({url})\n"
+                text += f'- <a href="{html.escape(url, quote=True)}">{html.escape(name)}</a>\n'
         else:
              text += "No Slow Partner links found."
-                
-        await query.message.reply_text(text, parse_mode='Markdown', disable_web_page_preview=True)
+
+        await query.message.reply_text(text, parse_mode='HTML', disable_web_page_preview=True)
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     logger.error(msg="Exception while handling an update:", exc_info=context.error)

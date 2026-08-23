@@ -1,10 +1,6 @@
 import requests
 from bs4 import BeautifulSoup
-import urllib3
 import logging
-
-# Disable SSL warnings
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
@@ -26,7 +22,7 @@ def find_working_domain():
         try:
             url = f"https://{domain}/search?q=test"
             logger.info(f"Testing {domain}...")
-            response = requests.get(url, headers=HEADERS, verify=False, timeout=5)
+            response = requests.get(url, headers=HEADERS, timeout=5)
             if response.status_code == 200:
                 CURRENT_DOMAIN = domain
                 logger.info(f"Found working domain: {CURRENT_DOMAIN}")
@@ -47,7 +43,7 @@ def search_books(query):
     params = {'q': query}
     
     try:
-        response = requests.get(url, params=params, headers=HEADERS, verify=False)
+        response = requests.get(url, params=params, headers=HEADERS)
         response.raise_for_status()
     except Exception as e:
         logger.error(f"Search request failed: {e}")
@@ -59,7 +55,7 @@ def search_books(query):
     seen_md5s = set()
     
     # Iterate through potential result items. 
-    # Based on the HTML structure in annas_sample.html:
+    # Result-row structure (verified against archived samples, now in _archive/):
     # <div class="flex pt-3 pb-3 border-b ...">
     #   ...
     #   <div class="max-w-full ...">
@@ -166,7 +162,7 @@ def get_download_links(md5):
         
     url = f"https://{domain}/md5/{md5}"
     try:
-        response = requests.get(url, headers=HEADERS, verify=False)
+        response = requests.get(url, headers=HEADERS)
         response.raise_for_status()
     except Exception as e:
         logger.error(f"MD5 fetch failed: {e}")
