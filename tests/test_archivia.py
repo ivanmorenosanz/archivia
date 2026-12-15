@@ -465,6 +465,94 @@ class TestLibgenSearch(unittest.TestCase):
         self.assertEqual(result["status"], "unavailable")
         self.assertEqual(result["results"], [])
 
+    def test_extract_isbn_formats(self):
+        self.assertEqual(data_fetcher.extract_isbn("9781098116736"), "9781098116736")
+        self.assertEqual(data_fetcher.extract_isbn("978-1-098-11673-6"), "9781098116736")
+        self.assertEqual(data_fetcher.extract_isbn("ISBN: 0-201-63361-2"), "0201633612")
+        self.assertEqual(data_fetcher.extract_isbn("012345678x"), "012345678X")
+        self.assertIsNone(data_fetcher.extract_isbn("Terraform: Up and Running"))
+        self.assertIsNone(data_fetcher.extract_isbn("12345"))
+
+    def test_isbn_search_uses_i_column_strips_hyphens_and_cleans_edition_badge(self):
+        md5_epub = "a" * 32
+        html_isbn = (
+            "<table><tr>"
+            '<td><a href="edition.php?id=146077039">Terraform: Up and Running, 3rd Edition <i>3</i></a>'
+            '<br/><a><i><font color="green"> 9781098116736; 9781098116743</font></i></a></td>'
+            "<td>Yevgeniy Brikman</td><td>O'Reilly</td><td>2022</td><td>English</td>"
+            '<td>451</td><td><a href="/file.php?id=1">9 MB</a></td><td>epub</td>'
+            f'<td><a href="/ads.php?md5={md5_epub}">1</a></td></tr></table>'
+        )
+        session = FakeSession(lambda url, params, timeout: FakeResp(200, text=html_isbn if params["topics[]"] == "l" else "<table></table>"))
+        with mock.patch.object(data_fetcher, "_get_tor_session", return_value=session), \
+             mock.patch.object(domain_resolver, "get_libgen_domains", return_value=["libgen.gl"]):
+            result = data_fetcher.libgen_search_books("978-1-098-11673-6", "ALL")
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(len(result["results"]), 1)
+        book = result["results"][0]
+        self.assertEqual(book["title"], "Terraform: Up and Running, 3rd Edition")
+        self.assertIn("9781098116736", book["isbn"])
+        self.assertEqual(session.calls[0]["params"]["columns[]"], "i")
+        self.assertEqual(session.calls[0]["params"]["req"], "9781098116736")
+
+    def test_isbn_epub_match_resolves_sibling_pdfs_when_profile_is_pdf(self):
+        md5_epub = "a" * 32
+        md5_pdf = "b" * 32
+        html_isbn = (
+            "<table><tr>"
+            '<td><a href="edition.php?id=1">Terraform: Up and Running, 3rd Edition <i>3</i></a></td>'
+            "<td>Yevgeniy Brikman</td><td>O'Reilly</td><td>2022</td><td>English</td>"
+            '<td>451</td><td><a href="/file.php?id=1">9 MB</a></td><td>epub</td>'
+            f'<td><a href="/ads.php?md5={md5_epub}">1</a></td></tr></table>'
+        )
+        html_title = (
+            "<table><tr>"
+            '<td><a href="edition.php?id=2">Terraform: Up and Running <i>3</i></a></td>'
+            "<td>Yevgeniy Brikman</td><td>O'Reilly</td><td>2022</td><td>English</td>"
+            '<td>451</td><td><a href="/file.php?id=2">10 MB</a></td><td>pdf</td>'
+            f'<td><a href="/ads.php?md5={md5_pdf}">1</a></td></tr></table>'
+        )
+        def handler(url, params, timeout):
+            if params["columns[]"] == "i" and params["topics[]"] == "l":
+                return FakeResp(200, text=html_isbn)
+            if params["columns[]"] == "t,a" and params["topics[]"] == "l":
+                return FakeResp(200, text=html_title)
+            return FakeResp(200, text="<table></table>")
+
+        session = FakeSession(handler)
+        with mock.patch.object(data_fetcher, "_get_tor_session", return_value=session), \
+             mock.patch.object(domain_resolver, "get_libgen_domains", return_value=["libgen.gl"]):
+            result = data_fetcher.libgen_search_books("9781098116736", "PDF")
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(len(result["results"]), 1)
+        self.assertEqual(result["results"][0]["extension"], "PDF")
+        self.assertEqual(result["resolved_title"], "Terraform: Up and Running")
+        self.assertIn("9781098116736", result["note"])
+        self.assertIn("showing PDF editions", result["note"])
+
+    def test_isbn_falls_back_to_available_format_when_no_sibling_pdf(self):
+        md5_epub = "a" * 32
+        html_isbn = (
+            "<table><tr>"
+            '<td><a href="edition.php?id=1">Unique EPUB Book</a></td>'
+            "<td>Author</td><td>Pub</td><td>2023</td><td>English</td>"
+            '<td>200</td><td><a href="/file.php?id=1">2 MB</a></td><td>epub</td>'
+            f'<td><a href="/ads.php?md5={md5_epub}">1</a></td></tr></table>'
+        )
+        def handler(url, params, timeout):
+            if params["columns[]"] == "i" and params["topics[]"] == "l":
+                return FakeResp(200, text=html_isbn)
+            return FakeResp(200, text="<table></table>")
+
+        session = FakeSession(handler)
+        with mock.patch.object(data_fetcher, "_get_tor_session", return_value=session), \
+             mock.patch.object(domain_resolver, "get_libgen_domains", return_value=["libgen.gl"]):
+            result = data_fetcher.libgen_search_books("9781098116736", "PDF")
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(len(result["results"]), 1)
+        self.assertEqual(result["results"][0]["extension"], "EPUB")
+        self.assertIn("showing available formats", result["note"])
+
 
 class TestAnnasSearch(unittest.TestCase):
     def test_protected_on_ddos_guard_403(self):

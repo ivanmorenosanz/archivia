@@ -158,6 +158,63 @@ def is_challenge_page(status_code, text) -> bool:
 _EXT_RE = re.compile(r"\b(PDF|EPUB|MOBI|AZW3|AZW|DJVU|CBZ|TXT)\b", re.I)
 _SIZE_RE = re.compile(r"([\d.]+\s*(?:TB|GB|MB|KB|B))\b", re.I)
 _YEAR_RE = re.compile(r"\b(1\d{3}|2\d{3})\b")
+_ISBN_FULL_RE = re.compile(r"^(?:isbn(?:[\s:-]*1[03])?[\s:-]*)?([0-9][0-9\-\s]{8,16}[0-9Xx])$", re.I)
+_ISBN_TOKEN_RE = re.compile(r"\b(?:97[89][0-9]{10}|[0-9]{9}[0-9Xx])\b")
+_EDITION_SUFFIX_RE = re.compile(
+    r"(?:,\s*|\s*[\(\[]\s*|\s+)(?:\d+(?:st|nd|rd|th)\s+ed(?:ition|\.)?|ed(?:ition|\.)?\s*\d+)(?:\s*[\)\]])?\s*$",
+    re.I,
+)
+
+
+def extract_isbn(query) -> str | None:
+    """If query is an ISBN-10 or ISBN-13 (with optional hyphens/spaces/ISBN prefix),
+    return the normalized uppercase digits-only ISBN; otherwise None."""
+    if not query:
+        return None
+    m = _ISBN_FULL_RE.match(str(query).strip())
+    if not m:
+        return None
+    cleaned = re.sub(r"[-\s]", "", m.group(1)).upper()
+    if len(cleaned) == 13 and cleaned.isdigit() and cleaned.startswith(("978", "979")):
+        return cleaned
+    if len(cleaned) == 10 and cleaned[:9].isdigit() and (cleaned[9].isdigit() or cleaned[9] == "X"):
+        return cleaned
+    return None
+
+
+def _strip_edition_suffix(title: str) -> str:
+    cleaned = _EDITION_SUFFIX_RE.sub("", str(title or "").strip()).strip(" ,:-")
+    return cleaned or str(title or "").strip()
+
+
+def _extract_libgen_title(title_a) -> str:
+    """Extract clean title text from a LibGen title anchor, stripping trailing
+    italic edition number badges like `<i>3</i>`."""
+    parts = []
+    for child in title_a.children:
+        if getattr(child, "name", None) == "i":
+            badge = child.get_text(" ", strip=True)
+            if badge.isdigit() and len(badge) <= 2:
+                continue
+            parts.append(badge)
+        elif hasattr(child, "get_text"):
+            parts.append(child.get_text(" ", strip=True))
+        else:
+            parts.append(str(child))
+    raw = " ".join(p.strip() for p in parts if p and p.strip())
+    return _fix_mojibake(re.sub(r"\s+", " ", raw).strip())
+
+
+def _extract_libgen_isbns(td0) -> list:
+    isbns = []
+    seen = set()
+    for font in td0.find_all("font"):
+        for tok in _ISBN_TOKEN_RE.findall(font.get_text(" ", strip=True)):
+            up = tok.upper()
+            if up not in seen:
+                seen.add(up)
+                isbns.append(up)
+    return isbns
 
 
 def _parse_meta_parts(text):
@@ -394,13 +451,15 @@ def _parse_libgen_rows(soup, domain, seen=None):
             size = ""
             extension = ""
 
+            isbns = []
             if len(tds) >= 8:
                 title_a = tds[0].find("a", href=True)
                 if title_a:
-                    title = _fix_mojibake(title_a.get_text(" ", strip=True))
+                    title = _extract_libgen_title(title_a)
                     page_url = title_a.get("href")
                 else:
                     title = _fix_mojibake(tds[0].get_text(" ", strip=True))
+                isbns = _extract_libgen_isbns(tds[0])
                 author = _fix_mojibake(tds[1].get_text(" ", strip=True)) or "Unknown Author"
                 year = tds[3].get_text(" ", strip=True) if len(tds) > 3 else ""
                 size = tds[6].get_text(" ", strip=True) if len(tds) > 6 else ""
@@ -460,6 +519,7 @@ def _parse_libgen_rows(soup, domain, seen=None):
                 "size": str(size or "").strip(),
                 "size_bytes": size_bytes,
                 "md5": md5,
+                "isbn": isbns,
                 "url": _abs_url(domain, page_url),
                 "source": "libgen",
                 "libgen_domain": domain,
@@ -473,6 +533,42 @@ def _parse_libgen_rows(soup, domain, seen=None):
     return results
 
 
+def _libgen_query_mirror(session, domain, req, columns, topics=("l", "f")):
+    all_results = []
+    mirror_ok = False
+    mirror_failed = False
+    for topic in topics:
+        params = {
+            "req": req,
+            "columns[]": columns,
+            "objects[]": "f",
+            "topics[]": topic,
+            "res": "50",
+        }
+        try:
+            response = session.get(
+                f"https://{domain}/index.php", params=params, timeout=(10, 25)
+            )
+        except Exception as exc:
+            logger.warning(f"[libgen] Search failed on {domain} topic={topic}: {exc}")
+            if topic == topics[0]:
+                mirror_failed = True
+                break
+            continue
+        status_code = getattr(response, "status_code", 200)
+        text = getattr(response, "text", "") or ""
+        if is_challenge_page(status_code, text) or not _response_ok(response):
+            logger.warning(f"[libgen] {domain} topic={topic} returned status {status_code}")
+            if topic == topics[0]:
+                mirror_failed = True
+                break
+            continue
+        mirror_ok = True
+        soup = BeautifulSoup(text, "html.parser")
+        all_results.extend(_parse_libgen_rows(soup, domain))
+    return all_results, mirror_ok, mirror_failed
+
+
 def libgen_search_books(query: str, preferred_format=None) -> dict:
     try:
         mirrors = domain_resolver.get_libgen_domains() or []
@@ -483,42 +579,15 @@ def libgen_search_books(query: str, preferred_format=None) -> dict:
         return {"results": [], "domain": None, "status": "unavailable"}
 
     fmt = str(preferred_format or "").strip().upper()
+    isbn = extract_isbn(query)
+    req_value = isbn if isbn else query
+    columns = "i" if isbn else "t,a"
     session = _get_tor_session()
 
     for domain in mirrors:
-        all_results = []
-        mirror_ok = False
-        mirror_failed = False
-        for topic in ("l", "f"):
-            params = {
-                "req": query,
-                "columns[]": "t,a",
-                "objects[]": "f",
-                "topics[]": topic,
-                "res": "50",
-            }
-            try:
-                response = session.get(
-                    f"https://{domain}/index.php", params=params, timeout=(10, 25)
-                )
-            except Exception as exc:
-                logger.warning(f"[libgen] Search failed on {domain} topic={topic}: {exc}")
-                if topic == "l":
-                    mirror_failed = True
-                    break
-                continue
-            status_code = getattr(response, "status_code", 200)
-            text = getattr(response, "text", "") or ""
-            if is_challenge_page(status_code, text) or not _response_ok(response):
-                logger.warning(f"[libgen] {domain} topic={topic} returned status {status_code}")
-                if topic == "l":
-                    mirror_failed = True
-                    break
-                continue
-            mirror_ok = True
-            soup = BeautifulSoup(text, "html.parser")
-            all_results.extend(_parse_libgen_rows(soup, domain))
-
+        raw_results, mirror_ok, mirror_failed = _libgen_query_mirror(
+            session, domain, req_value, columns, topics=("l", "f")
+        )
         if mirror_failed or not mirror_ok:
             try:
                 domain_resolver.mark_domain_failed("libgen", domain)
@@ -526,12 +595,49 @@ def libgen_search_books(query: str, preferred_format=None) -> dict:
                 pass
             continue
 
+        note = ""
+        resolved_title = ""
         if fmt and fmt != "ALL":
-            all_results = [
-                r for r in all_results if (r.get("extension") or "").upper() == fmt
+            filtered = [
+                r for r in raw_results if (r.get("extension") or "").upper() == fmt
             ]
+            # An ISBN often identifies one specific edition/format (e.g. EPUB ISBN
+            # while the user's profile asks for PDF). When the ISBN matched in another
+            # format, look up sibling editions in the user's preferred format by title
+            # on the same mirror, or fall back to showing the ISBN match itself.
+            if isbn and not filtered and raw_results:
+                matched = raw_results[0]
+                matched_title = matched.get("title") or ""
+                matched_ext = (matched.get("extension") or "").upper()
+                base_title = _strip_edition_suffix(matched_title)
+                resolved_title = base_title or matched_title
+                sibling_pdf = []
+                if base_title:
+                    sib_rows, _ok, _fail = _libgen_query_mirror(
+                        session, domain, base_title, "t,a", topics=("l", "f")
+                    )
+                    sibling_pdf = [
+                        r for r in sib_rows if (r.get("extension") or "").upper() == fmt
+                    ]
+                if sibling_pdf:
+                    all_results = sibling_pdf
+                    ext_info = f" ({matched_ext})" if matched_ext else ""
+                    note = f'ISBN {isbn} matched "{matched_title}"{ext_info} — showing {fmt} editions'
+                else:
+                    all_results = raw_results
+                    note = f"No {fmt} found for ISBN {isbn} — showing available formats"
+            else:
+                all_results = filtered
+        else:
+            all_results = raw_results
+
         all_results = ranking.dedupe_books(all_results)
-        return {"results": all_results, "domain": domain, "status": "ok"}
+        out = {"results": all_results, "domain": domain, "status": "ok"}
+        if note:
+            out["note"] = note
+        if resolved_title:
+            out["resolved_title"] = resolved_title
+        return out
 
     return {"results": [], "domain": mirrors[0] if mirrors else None, "status": "unavailable"}
 
@@ -614,11 +720,15 @@ def gutendex_search_books(query: str, preferred_format=None) -> dict:
 
 
 def openlibrary_search_books(query: str, preferred_format=None) -> dict:
+    isbn = extract_isbn(query)
     params = {
-        "q": query,
         "limit": 15,
         "fields": "key,title,author_name,first_publish_year,isbn,ebook_access",
     }
+    if isbn:
+        params["isbn"] = isbn
+    else:
+        params["q"] = query
     try:
         response = _get_direct_session().get(
             "https://openlibrary.org/search.json", params=params, timeout=(5, 10)
@@ -652,9 +762,11 @@ def openlibrary_search_books(query: str, preferred_format=None) -> dict:
         year = str(year_val) if year_val else ""
         isbn_list = doc.get("isbn") or []
         if isinstance(isbn_list, (list, tuple)):
-            isbn = str(isbn_list[0]) if isbn_list else ""
+            isbns = [str(x) for x in isbn_list if str(x).strip()]
+            isbn = isbns[0] if isbns else ""
         else:
             isbn = str(isbn_list or "")
+            isbns = [isbn] if isbn else []
         key = str(doc.get("key") or "")
         url = f"https://openlibrary.org{key}" if key else ""
         results.append({
@@ -668,6 +780,7 @@ def openlibrary_search_books(query: str, preferred_format=None) -> dict:
             "url": url,
             "download_url": "",
             "isbn": isbn,
+            "isbns": isbns,
             "source": "openlibrary",
             "downloadable": False,
         })

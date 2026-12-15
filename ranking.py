@@ -30,14 +30,17 @@ def extract_year(year_val) -> int:
 
 
 def _isbn_candidates(book) -> list:
-    raw = book.get("isbn", "") if isinstance(book, dict) else ""
+    if not isinstance(book, dict):
+        return []
     values = []
-    if raw is None:
-        return values
-    if isinstance(raw, (list, tuple)):
-        values = [str(v) for v in raw]
-    else:
-        values = [str(raw)]
+    for field in ("isbn", "isbns"):
+        raw = book.get(field)
+        if not raw:
+            continue
+        if isinstance(raw, (list, tuple)):
+            values.extend(str(v) for v in raw if v)
+        else:
+            values.append(str(raw))
     return values
 
 

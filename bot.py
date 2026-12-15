@@ -481,12 +481,13 @@ async def _execute_search(update, context, query):
     gutendex_data = outcome_at(2)
     openlibrary_data = outcome_at(3)
 
+    rank_query = str(libgen_data.get("resolved_title") or query)
     primary_raw = []
     primary_raw.extend(libgen_data.get("results") or [])
     primary_raw.extend(annas_data.get("results") or [])
     primary_raw.extend(gutendex_data.get("results") or [])
-    primary = ranking.sort_results(primary_raw, query, sort_by)
-    catalog = ranking.sort_results(list(openlibrary_data.get("results") or []), query, sort_by)
+    primary = ranking.sort_results(primary_raw, rank_query, sort_by)
+    catalog = ranking.sort_results(list(openlibrary_data.get("results") or []), rank_query, sort_by)
     display = list(primary)
     if len(primary) < 5:
         display = display + list(catalog)
@@ -512,6 +513,9 @@ async def _execute_search(update, context, query):
             annas_search_url = f"https://{domain_for_url}/search?q={urllib.parse.quote_plus(str(query))}"
 
     note_parts = []
+    libgen_note = str(libgen_data.get("note") or "").strip()
+    if libgen_note:
+        note_parts.append(libgen_note)
     if not primary:
         if str(libgen_data.get("status") or "").lower() not in ("ok", ""):
             note_parts.append("LibGen mirrors unreachable")
@@ -524,6 +528,7 @@ async def _execute_search(update, context, query):
     search_state = {
         "sid": sid,
         "query": query,
+        "rank_query": rank_query,
         "results": display,
         "primary_results": primary,
         "catalog_results": catalog,
@@ -854,7 +859,7 @@ async def handle_search_sort_callback(update: Update, context: ContextTypes.DEFA
         mode = "relevance"
     await query.answer()
 
-    search_query = str(state.get("query") or state.get("q") or "")
+    search_query = str(state.get("rank_query") or state.get("query") or state.get("q") or "")
     catalog, catalog_key = _state_list(
         state,
         ("catalog_results", "catalog", "openlibrary_results", "open_library_results", "catalog_books"),
