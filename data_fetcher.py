@@ -14,7 +14,9 @@ import ranking
 
 logger = logging.getLogger(__name__)
 
+BOOKS_DIR = config.BOOKS_DIR
 MAX_DOWNLOAD_BYTES = config.MAX_DOWNLOAD_BYTES
+MAX_TELEGRAM_BYTES = config.MAX_TELEGRAM_BYTES
 TOR_PROXY = config.TOR_PROXY
 TOR_PROXIES = {"http": TOR_PROXY, "https": TOR_PROXY}
 HEADERS = {"User-Agent": config.BROWSER_USER_AGENT}
@@ -851,11 +853,28 @@ def resolve_libgen_download_url(md5, domain=None):
     return None
 
 
+def _unique_dest_path(dest_dir: str, filename: str, unique_key: str) -> str:
+    candidate = os.path.join(dest_dir, filename)
+    if not os.path.exists(candidate):
+        return candidate
+    stem, ext = os.path.splitext(filename)
+    short_key = re.sub(r"[^A-Za-z0-9]", "", str(unique_key or ""))[:8] or "copy"
+    tagged = os.path.join(dest_dir, f"{stem} ({short_key}){ext}")
+    if not os.path.exists(tagged):
+        return tagged
+    idx = 2
+    while True:
+        alt = os.path.join(dest_dir, f"{stem} ({short_key}-{idx}){ext}")
+        if not os.path.exists(alt):
+            return alt
+        idx += 1
+
+
 def _stream_download(session, url, dest_dir, unique_key, filename):
-    final_path = os.path.join(dest_dir, f"archivia_{unique_key}_{filename}")
-    part_path = os.path.join(dest_dir, f"archivia_{unique_key}.part")
+    os.makedirs(dest_dir, exist_ok=True)
+    part_path = os.path.join(dest_dir, f".archivia_{unique_key}.part")
     try:
-        response = session.get(url, timeout=(10, 120), stream=True)
+        response = session.get(url, timeout=(15, 300), stream=True)
         entered = True
         context = response
         if hasattr(response, "__enter__"):
@@ -892,8 +911,9 @@ def _stream_download(session, url, dest_dir, unique_key, filename):
                         continue
                     total += len(chunk)
                     if total > MAX_DOWNLOAD_BYTES:
+                        max_mb = MAX_DOWNLOAD_BYTES // (1024 * 1024)
                         raise DownloadError(
-                            "File is too large to send over Telegram (max 48 MB)."
+                            f"File exceeds the maximum download limit ({max_mb} MB)."
                         )
                     handle.write(chunk)
         finally:
@@ -905,8 +925,9 @@ def _stream_download(session, url, dest_dir, unique_key, filename):
                     pass
         if not os.path.exists(part_path) or os.path.getsize(part_path) == 0:
             raise DownloadError("Downloaded file is empty.")
+        final_path = _unique_dest_path(dest_dir, filename, unique_key)
         os.replace(part_path, final_path)
-        return final_path, filename, os.path.getsize(final_path)
+        return final_path, os.path.basename(final_path), os.path.getsize(final_path)
     except DownloadError:
         _remove_quietly(part_path)
         raise
@@ -915,7 +936,8 @@ def _stream_download(session, url, dest_dir, unique_key, filename):
         raise DownloadError(f"Download failed: {exc}")
 
 
-def download_libgen_book(book, dest_dir="/tmp"):
+def download_libgen_book(book, dest_dir=None):
+    target_dir = dest_dir or config.BOOKS_DIR
     md5 = str(book.get("md5") or "").strip().lower()
     if not md5:
         raise DownloadError("This result has no Libgen md5 — can't be downloaded.")
@@ -924,7 +946,8 @@ def download_libgen_book(book, dest_dir="/tmp"):
     if not isinstance(size, (int, float)):
         size = parse_size_bytes(book.get("size", ""))
     if size and size > MAX_DOWNLOAD_BYTES:
-        raise DownloadError("File is too large to send over Telegram (max 48 MB).")
+        max_mb = MAX_DOWNLOAD_BYTES // (1024 * 1024)
+        raise DownloadError(f"File exceeds the maximum download limit ({max_mb} MB).")
 
     ext = str(book.get("extension") or "").strip() or "bin"
     filename = _safe_filename(book.get("title", "book"), ext)
@@ -961,14 +984,15 @@ def download_libgen_book(book, dest_dir="/tmp"):
 
     if not dl_url:
         raise DownloadError("No direct download link found for this book.")
-    return _stream_download(_get_tor_session(), dl_url, dest_dir, md5, filename)
+    return _stream_download(_get_tor_session(), dl_url, target_dir, md5, filename)
 
 
-def download_book(book: dict, dest_dir: str = "/tmp"):
+def download_book(book: dict, dest_dir: str | None = None):
+    target_dir = dest_dir or config.BOOKS_DIR
     if not isinstance(book, dict):
         raise DownloadError("This result cannot be downloaded directly.")
     if book.get("source") == "libgen":
-        return download_libgen_book(book, dest_dir)
+        return download_libgen_book(book, target_dir)
     download_url = book.get("download_url")
     if download_url:
         ext = str(book.get("extension") or "").strip()
@@ -980,7 +1004,7 @@ def download_book(book: dict, dest_dir: str = "/tmp"):
         if not unique:
             unique = re.sub(r"[^A-Za-z0-9]", "", filename)[:24] or "direct"
         return _stream_download(
-            _get_direct_session(), str(download_url), dest_dir, unique, filename
+            _get_direct_session(), str(download_url), target_dir, unique, filename
         )
     raise DownloadError("This result cannot be downloaded directly.")
 

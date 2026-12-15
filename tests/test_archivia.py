@@ -89,7 +89,9 @@ class TestConfig(unittest.TestCase):
         self.assertEqual(config.USER_AGENT, "ArchiviaBot/2.0 (+https://github.com/ivanmorenosanz/archivia)")
         self.assertIn("Mozilla/5.0", config.BROWSER_USER_AGENT)
         self.assertIn("Chrome", config.BROWSER_USER_AGENT)
-        self.assertEqual(config.MAX_DOWNLOAD_BYTES, 48 * 1024 * 1024)
+        self.assertEqual(config.MAX_DOWNLOAD_BYTES, 2 * 1024 * 1024 * 1024)
+        self.assertEqual(config.MAX_TELEGRAM_BYTES, 50 * 1024 * 1024)
+        self.assertTrue(config.BOOKS_DIR.endswith("/Books"))
         self.assertIsInstance(config.DOMAIN_CACHE_TTL, int)
         self.assertGreater(config.DOMAIN_CACHE_TTL, 0)
         self.assertIsInstance(config.BOT_TOKEN, str)
@@ -892,6 +894,45 @@ class TestBotCallbacks(unittest.IsolatedAsyncioTestCase):
                 await bot.handle_callback(update, context)
             self.assertEqual(update.callback_query.answer.await_count, 1)
             self.assertEqual(context.bot.send_document.await_count, 1)
+            # File must remain saved on disk (never deleted after sending)
+            self.assertTrue(os.path.exists(path))
+            self.assertIn(path, context.bot.send_document.call_args.kwargs.get("caption", ""))
+
+    async def test_download_callback_large_file_saves_to_disk_without_telegram_upload(self):
+        book = make_book(1, title="Terraform in Depth", size="58 MB", size_bytes=58 * 1024 * 1024)
+        state = make_state([book])
+        text, markup = bot.render_search_page(state, 0)
+        self.assertIn("Terraform in Depth", text)
+        self.assertTrue(any(b.text == "💾 1" for b in all_buttons(markup)))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "Terraform in Depth.pdf")
+            with open(path, "wb") as fh:
+                fh.write(b"x")
+            update = make_callback_update("dl:abc123:0")
+            context = make_context({"searches": OrderedDict([("abc123", state)])})
+            with mock.patch.object(
+                bot.data_fetcher,
+                "download_book",
+                return_value=(path, "Terraform in Depth.pdf", 58 * 1024 * 1024),
+            ):
+                await bot.handle_callback(update, context)
+            self.assertEqual(update.callback_query.answer.await_count, 1)
+            self.assertEqual(context.bot.send_document.await_count, 0)
+            self.assertEqual(context.bot.send_message.await_count, 1)
+            msg = context.bot.send_message.call_args.kwargs["text"]
+            self.assertIn(path, msg)
+            self.assertIn("58.0 MB", msg)
+            self.assertTrue(os.path.exists(path))
+
+    def test_unique_dest_path_avoids_overwrite(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p1 = data_fetcher._unique_dest_path(tmp, "Book.pdf", "abcdef123456")
+            self.assertEqual(p1, os.path.join(tmp, "Book.pdf"))
+            with open(p1, "wb") as fh:
+                fh.write(b"1")
+            p2 = data_fetcher._unique_dest_path(tmp, "Book.pdf", "abcdef123456")
+            self.assertEqual(p2, os.path.join(tmp, "Book (abcdef12).pdf"))
 
     async def test_download_callback_single_answer_on_error_escapes_html(self):
         book = make_book(1, title="<Bad & Title>")

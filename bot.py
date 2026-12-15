@@ -342,8 +342,14 @@ def render_search_page(search_state: dict, page: int):
     for offset, book in enumerate(page_items):
         if isinstance(book, dict) and book.get("downloadable"):
             global_idx = start + offset
+            size_bytes = book.get("size_bytes")
+            icon = (
+                "💾"
+                if isinstance(size_bytes, (int, float)) and size_bytes > config.MAX_TELEGRAM_BYTES
+                else "⬇️"
+            )
             download_buttons.append(
-                InlineKeyboardButton(f"⬇️ {global_idx + 1}", callback_data=f"dl:{sid}:{global_idx}")
+                InlineKeyboardButton(f"{icon} {global_idx + 1}", callback_data=f"dl:{sid}:{global_idx}")
             )
     for i in range(0, len(download_buttons), 5):
         keyboard_rows.append(download_buttons[i:i + 5])
@@ -901,6 +907,17 @@ async def handle_search_sort_callback(update: Update, context: ContextTypes.DEFA
     await _safe_edit_message_text(query, text, reply_markup=markup)
 
 
+def _human_size(num_bytes: int) -> str:
+    value = float(num_bytes or 0)
+    if value >= 1024 * 1024 * 1024:
+        return f"{value / (1024 * 1024 * 1024):.2f} GB"
+    if value >= 1024 * 1024:
+        return f"{value / (1024 * 1024):.1f} MB"
+    if value >= 1024:
+        return f"{value / 1024:.1f} KB"
+    return f"{int(value)} B"
+
+
 async def handle_download_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     data = str(query.data or "")
@@ -919,15 +936,51 @@ async def handle_download_callback(update: Update, context: ContextTypes.DEFAULT
         await query.answer("This result has expired — please search again.", show_alert=True)
         return
     book = display[idx]
-    await query.answer("⬇️ Downloading…")
+    await query.answer("⬇️ Downloading & saving to Books…")
     chat_id = update.effective_chat.id
-    path = None
     try:
         await context.bot.send_chat_action(chat_id=chat_id, action="upload_document")
-        path, filename, _size = await asyncio.to_thread(data_fetcher.download_book, book)
+        path, filename, size = await asyncio.to_thread(data_fetcher.download_book, book)
+        limit_mb = config.MAX_TELEGRAM_BYTES // (1024 * 1024)
+        if size > config.MAX_TELEGRAM_BYTES:
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text=(
+                    f"✅ Saved <b>{_esc(filename)}</b> ({_esc(_human_size(size))}) to:\n"
+                    f"<code>{_esc(path)}</code>\n\n"
+                    f"<i>Not attached in chat because it exceeds Telegram's {limit_mb} MB Bot API limit.</i>"
+                ),
+                parse_mode="HTML",
+                disable_web_page_preview=True,
+            )
+            return
+
         await context.bot.send_chat_action(chat_id=chat_id, action="upload_document")
-        with open(path, "rb") as handle:
-            await context.bot.send_document(chat_id=chat_id, document=handle, filename=filename)
+        try:
+            with open(path, "rb") as handle:
+                await context.bot.send_document(
+                    chat_id=chat_id,
+                    document=handle,
+                    filename=filename,
+                    caption=f"💾 Saved to <code>{_esc(path)}</code>",
+                    parse_mode="HTML",
+                )
+        except Exception as send_exc:
+            err_lower = str(send_exc).lower()
+            if any(k in err_lower for k in ("too large", "too big", "413", "entity too large")):
+                await context.bot.send_message(
+                    chat_id=chat_id,
+                    text=(
+                        f"✅ Saved <b>{_esc(filename)}</b> ({_esc(_human_size(size))}) to:\n"
+                        f"<code>{_esc(path)}</code>\n\n"
+                        f"<i>Telegram rejected the attachment ({limit_mb} MB limit), "
+                        "but the file is saved on the server.</i>"
+                    ),
+                    parse_mode="HTML",
+                    disable_web_page_preview=True,
+                )
+                return
+            raise
     except data_fetcher.DownloadError as exc:
         logger.warning(f"Download failed for {book.get('title', '?')}: {exc}")
         await context.bot.send_message(
@@ -951,9 +1004,6 @@ async def handle_download_callback(update: Update, context: ContextTypes.DEFAULT
             parse_mode="HTML",
             disable_web_page_preview=True,
         )
-    finally:
-        if path:
-            data_fetcher._remove_quietly(path)
 
 
 async def handle_status_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1007,7 +1057,17 @@ if __name__ == "__main__":
         print("❌ Please set BOT_TOKEN in the .env file next to bot.py (see README.md).")
         raise SystemExit(1)
 
-    application = ApplicationBuilder().token(BOT_TOKEN).build()
+    builder = (
+        ApplicationBuilder()
+        .token(BOT_TOKEN)
+        .write_timeout(180)
+        .read_timeout(60)
+    )
+    if config.TELEGRAM_API_BASE_URL:
+        builder = builder.base_url(config.TELEGRAM_API_BASE_URL)
+        if config.TELEGRAM_LOCAL_MODE:
+            builder = builder.local_mode(True)
+    application = builder.build()
 
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("help", help_cmd))

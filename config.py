@@ -13,7 +13,18 @@ LIBGEN_DOMAINS_OVERRIDE = [
     d.strip() for d in (os.getenv("LIBGEN_DOMAINS") or "").split(",") if d.strip()
 ]
 DOMAIN_CACHE_TTL = int(os.getenv("DOMAIN_CACHE_TTL") or str(6 * 3600))
-MAX_DOWNLOAD_BYTES = 48 * 1024 * 1024
+BOOKS_DIR = (os.getenv("BOOKS_DIR") or "/mnt/HDD_WD/Media/Books").strip()
+MAX_DOWNLOAD_BYTES = int(os.getenv("MAX_DOWNLOAD_BYTES") or str(2 * 1024 * 1024 * 1024))
+TELEGRAM_API_BASE_URL = (os.getenv("TELEGRAM_API_BASE_URL") or "").strip()
+TELEGRAM_LOCAL_MODE = (os.getenv("TELEGRAM_LOCAL_MODE") or "").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+)
+MAX_TELEGRAM_BYTES = int(
+    os.getenv("MAX_TELEGRAM_BYTES")
+    or str(2 * 1024 * 1024 * 1024 if TELEGRAM_API_BASE_URL else 50 * 1024 * 1024)
+)
 USER_AGENT = "ArchiviaBot/2.0 (+https://github.com/ivanmorenosanz/archivia)"
 BROWSER_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
