@@ -21,6 +21,7 @@ from telegram.ext import (
 import config
 import data_fetcher
 import domain_resolver
+import local_catalog
 import profile_store
 import ranking
 
@@ -151,6 +152,7 @@ def _format_size(book) -> str:
 _SOURCE_LABELS = {
     "libgen": "📚 LibGen",
     "annas": "🌐 Anna's Archive",
+    "annas_local": "🗂 Anna's Catalog",
     "gutendex": "📖 Gutenberg",
     "openlibrary": "🏛 Open Library (catalog)",
 }
@@ -476,6 +478,7 @@ async def _execute_search(update, context, query):
         asyncio.to_thread(data_fetcher.annas_search_books, query, preferred_format),
         asyncio.to_thread(data_fetcher.gutendex_search_books, query, preferred_format),
         asyncio.to_thread(data_fetcher.openlibrary_search_books, query, preferred_format),
+        asyncio.to_thread(local_catalog.search_local_catalog, query, preferred_format),
         return_exceptions=True,
     )
 
@@ -490,13 +493,17 @@ async def _execute_search(update, context, query):
     annas_data = outcome_at(1)
     gutendex_data = outcome_at(2)
     openlibrary_data = outcome_at(3)
+    local_data = outcome_at(4)
 
     rank_query = str(libgen_data.get("resolved_title") or query)
     primary_raw = []
     primary_raw.extend(libgen_data.get("results") or [])
+    # Local catalog second so dedupe keeps the LibGen entry when the
+    # same MD5 appears in both (first entry wins on a quality tie).
+    primary_raw.extend(local_data.get("results") or [])
     primary_raw.extend(annas_data.get("results") or [])
     primary_raw.extend(gutendex_data.get("results") or [])
-    primary = ranking.sort_results(primary_raw, rank_query, sort_by)
+    primary = ranking.sort_results(ranking.dedupe_books(primary_raw), rank_query, sort_by)
     catalog = ranking.sort_results(list(openlibrary_data.get("results") or []), rank_query, sort_by)
     display = list(primary)
     if len(primary) < 5:
@@ -526,6 +533,9 @@ async def _execute_search(update, context, query):
     libgen_note = str(libgen_data.get("note") or "").strip()
     if libgen_note:
         note_parts.append(libgen_note)
+    local_note = str(local_data.get("note") or "").strip()
+    if local_note and local_note not in note_parts:
+        note_parts.append(local_note)
     if not primary:
         if str(libgen_data.get("status") or "").lower() not in ("ok", ""):
             note_parts.append("LibGen mirrors unreachable")
@@ -550,6 +560,8 @@ async def _execute_search(update, context, query):
         "annas_status": annas_data.get("status"),
         "gutendex_status": gutendex_data.get("status"),
         "openlibrary_status": openlibrary_data.get("status"),
+        "annas_local_status": local_data.get("status"),
+        "local_catalog_status": local_data.get("status"),
         "note": note,
     }
     searches[sid] = search_state
@@ -626,9 +638,19 @@ async def profile_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(text, reply_markup=markup, parse_mode="HTML", disable_web_page_preview=True)
 
 
-def _build_status_text(snapshot, tor_ok) -> str:
+def _build_status_text(snapshot, tor_ok, catalog_stats=None) -> str:
     if not isinstance(snapshot, dict):
         snapshot = {"annas": [], "libgen": [], "updated_at": 0.0, "sources": {}}
+    if catalog_stats is None and isinstance(snapshot, dict):
+        for key in ("catalog", "local_catalog", "catalog_stats", "local_catalog_stats"):
+            if isinstance(snapshot.get(key), dict):
+                catalog_stats = snapshot[key]
+                break
+    if catalog_stats is None:
+        try:
+            catalog_stats = local_catalog.get_catalog_stats()
+        except Exception:
+            catalog_stats = {"exists": False, "books": 0, "size_bytes": 0}
     lines = ["<b>📡 Archivia status</b>", ""]
     lines.append("<b>🌐 Anna's Archive domains</b>")
     annas_entries = snapshot.get("annas") or []
@@ -660,6 +682,13 @@ def _build_status_text(snapshot, tor_ok) -> str:
     else:
         lines.append("• none discovered")
     lines.append("")
+    if isinstance(catalog_stats, dict) and catalog_stats.get("exists"):
+        lines.append(
+            f"<b>🗂 Local catalog:</b> {int(catalog_stats.get('books') or 0):,} books "
+            f"({_esc(_human_size(int(catalog_stats.get('size_bytes') or 0)))})"
+        )
+    else:
+        lines.append("<b>🗂 Local catalog:</b> not imported yet — run import_catalog.py")
     tor_text = "✅ OK via Tor" if tor_ok else "❌ unavailable"
     lines.append(f"<b>Tor:</b> {tor_text}")
     sources = snapshot.get("sources") or {}
@@ -694,11 +723,12 @@ async def _safe_edit_message_text(query, text, reply_markup=None):
 
 
 async def _status_content(force_refresh=False):
-    snapshot, tor_ok = await asyncio.gather(
+    snapshot, tor_ok, catalog_stats = await asyncio.gather(
         asyncio.to_thread(domain_resolver.get_status_snapshot, force_refresh),
         asyncio.to_thread(data_fetcher.check_tor_health),
+        asyncio.to_thread(local_catalog.get_catalog_stats),
     )
-    text = _build_status_text(snapshot, tor_ok)
+    text = _build_status_text(snapshot, tor_ok, catalog_stats=catalog_stats)
     markup = InlineKeyboardMarkup([
         [InlineKeyboardButton("🔄 Refresh", callback_data="st:refresh")]
     ])

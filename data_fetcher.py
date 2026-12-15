@@ -1015,7 +1015,10 @@ def download_book(book: dict, dest_dir: str | None = None):
     target_dir = dest_dir or config.BOOKS_DIR
     if not isinstance(book, dict):
         raise DownloadError("This result cannot be downloaded directly.")
-    if book.get("source") == "libgen":
+    if book.get("source") in ("libgen", "annas_local") and book.get("md5"):
+        # annas_local books are discovered from the offline Anna's Archive
+        # metadata catalog; try the LibGen MD5 download first (mirrored
+        # files download directly, others surface the Anna's /md5/ link).
         return download_libgen_book(book, target_dir)
     download_url = book.get("download_url")
     if download_url:

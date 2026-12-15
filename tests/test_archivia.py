@@ -1,4 +1,10 @@
+import contextlib
+import gzip
+import io
+import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -13,6 +19,8 @@ import profile_store
 import ranking
 import data_fetcher
 import bot
+import local_catalog
+import import_catalog
 
 
 class FakeResp:
@@ -1077,6 +1085,520 @@ class TestBotMessageFlow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sent.edit_text.call_args.kwargs.get("parse_mode"), "HTML")
         sid = next(iter(context.user_data["searches"]))
         self.assertEqual(len(sid), 6)
+
+
+class TestLocalCatalogExtract(unittest.TestCase):
+    def test_config_catalog_db(self):
+        self.assertIsInstance(config.CATALOG_DB, str)
+        self.assertTrue(config.CATALOG_DB.endswith("catalog.db"))
+
+    def test_zlib3_wrapped_record(self):
+        rec = local_catalog.extract_aac_record({
+            "aacid": "aacid__zlib3_records__20240101T000000Z__deadbeef",
+            "metadata": {
+                "md5": "A" * 32,
+                "title": "Dune",
+                "author": "Frank Herbert",
+                "year": 1965,
+                "extension": "pdf",
+                "filesize": 2000000,
+                "language": "en",
+                "isbns": ["978-0-441-17271-9", "0441172717"],
+            },
+        })
+        self.assertIsNotNone(rec)
+        self.assertEqual(rec["md5"], "a" * 32)
+        self.assertEqual(rec["title"], "Dune")
+        self.assertEqual(rec["author"], "Frank Herbert")
+        self.assertEqual(rec["year"], 1965)
+        self.assertEqual(rec["extension"], "PDF")
+        self.assertEqual(rec["filesize"], 2000000)
+        self.assertEqual(rec["language"], "en")
+        self.assertEqual(rec["collection"], "zlib3_records")
+        self.assertEqual(rec["isbns"], ["9780441172719", "0441172717"])
+
+    def test_libgenli_wrapped_and_md5_reported(self):
+        rec = local_catalog.extract_aac_record({
+            "aacid": "aacid__libgenli_records__20240202__cafe",
+            "metadata": {
+                "md5_reported": "B" * 32,
+                "Title": "Flat Book",
+                "Author": "Some Author",
+                "Year": "2020",
+                "Extension": ".epub",
+                "size": "12345",
+                "Language": "EN",
+                "isbn13": "9780134685991",
+            },
+        })
+        self.assertIsNotNone(rec)
+        self.assertEqual(rec["md5"], "b" * 32)
+        self.assertEqual(rec["title"], "Flat Book")
+        self.assertEqual(rec["extension"], "EPUB")
+        self.assertEqual(rec["filesize"], 12345)
+        self.assertEqual(rec["language"], "en")
+        self.assertEqual(rec["collection"], "libgenli_records")
+        self.assertEqual(rec["isbns"], ["9780134685991"])
+
+    def test_md5_reported_fallback_and_nested_file_unified_data(self):
+        rec = local_catalog.extract_aac_record({
+            "md5": "not-valid",
+            "md5_reported": "c" * 32,
+            "title": "Reported Book",
+        })
+        self.assertEqual(rec["md5"], "c" * 32)
+        rec2 = local_catalog.extract_aac_record({
+            "title": "Nested Book",
+            "file_unified_data": {"md5": "D" * 32},
+        })
+        self.assertEqual(rec2["md5"], "d" * 32)
+
+    def test_list_authors_flat_capitalized_fields_and_comma_filesize(self):
+        rec = local_catalog.extract_aac_record({
+            "md5": "e" * 32,
+            "Title": "Multi Author Book",
+            "authors": ["Tim O'Reilly", "Second Author"],
+            "date": "2021-05-01",
+            "format": ".mobi",
+            "filesize_reported": "1,500",
+            "lang": "English",
+        })
+        self.assertEqual(rec["author"], "Tim O'Reilly, Second Author")
+        self.assertEqual(rec["year"], 2021)
+        self.assertEqual(rec["extension"], "MOBI")
+        self.assertEqual(rec["filesize"], 1500)
+        self.assertEqual(rec["language"], "english")
+
+    def test_isbn_extraction_dedupes_cleans_and_identifier(self):
+        rec = local_catalog.extract_aac_record({
+            "md5": "f" * 32,
+            "title": "ISBN Book",
+            "isbns": ["978-0-13-468599-1", "9780134685991", "0-441-17271-7"],
+            "isbn": "9780134685991",
+            "identifier": "urn:isbn:9781098116736",
+        })
+        self.assertEqual(
+            rec["isbns"],
+            ["9780134685991", "0441172717", "9781098116736"],
+        )
+
+    def test_year_out_of_range_becomes_zero(self):
+        rec = local_catalog.extract_aac_record({
+            "md5": "1" * 32, "title": "Future Book", "year": 2100,
+        })
+        self.assertEqual(rec["year"], 0)
+        rec2 = local_catalog.extract_aac_record({
+            "md5": "2" * 32, "title": "Old Book", "date": "unknown",
+        })
+        self.assertEqual(rec2["year"], 0)
+
+    def test_invalid_records_return_none(self):
+        cases = [
+            {"title": "No MD5", "author": "X"},
+            {"md5": "xyz", "title": "Bad MD5"},
+            {"md5": "g" * 32, "title": "Non-hex MD5"},
+            {"md5": "a" * 31, "title": "Short MD5"},
+            {"md5": "a" * 32, "title": ""},
+            {"md5": "a" * 32, "title": "   "},
+            {"md5": "a" * 32},
+            None,
+            ["not", "a", "dict"],
+            "string",
+        ]
+        for case in cases:
+            with self.subTest(case=case):
+                self.assertIsNone(local_catalog.extract_aac_record(case))
+
+
+def _local_catalog_records():
+    """(valid records, raw lines) for import/search tests."""
+    records = [
+        {  # Dune PDF (wrapped zlib3)
+            "aacid": "aacid__zlib3_records__2024__x1",
+            "metadata": {
+                "md5": "a" * 32, "title": "Dune", "author": "Frank Herbert",
+                "year": 1965, "extension": "pdf", "filesize": 2000000,
+                "language": "en", "isbns": ["9780441172719", "0441172717"],
+            },
+        },
+        {  # Dune EPUB
+            "md5": "b" * 32, "title": "Dune", "author": "Frank Herbert",
+            "year": 1965, "extension": "EPUB", "filesize": 1500000,
+            "language": "en", "isbns": ["9780441172719"],
+        },
+        {  # Dune MOBI, unknown size
+            "md5": "c" * 32, "title": "Dune", "author": "Frank Herbert",
+            "year": 1969, "extension": "MOBI", "filesize": 0,
+            "language": "en", "isbns": [],
+        },
+        {  # Terraform EPUB only (format-fallback target)
+            "md5": "d" * 32, "title": "Terraform: Up and Running",
+            "author": "Yevgeniy Brikman", "year": 2022, "extension": "EPUB",
+            "filesize": 9000000, "language": "en",
+            "isbns": ["9781098116736"],
+        },
+        {  # C++ / O'Reilly punctuation target
+            "md5_reported": "e" * 32, "Title": "C++ Programming: A Guide",
+            "authors": ["Tim O'Reilly", "Second Author"], "date": "2021-05-01",
+            "format": ".epub", "filesize_reported": "1500", "lang": "English",
+            "isbn13": "9780134685991",
+        },
+        {  # Oversized PDF (not downloadable)
+            "md5": "f" * 32, "title": "Huge Manual", "author": "Big Author",
+            "year": 2020, "extension": "PDF",
+            "filesize": 3 * 1024 * 1024 * 1024, "language": "en",
+        },
+        {  # Spanish book (language-filter target)
+            "md5": "9" * 32, "title": "El Quijote",
+            "author": "Miguel de Cervantes", "year": 1605,
+            "extension": "EPUB", "filesize": 800000, "language": "es",
+        },
+    ]
+    raw_lines = [json.dumps(r) for r in records]
+    raw_lines.append("{not valid json")
+    raw_lines.append(json.dumps({"title": "No MD5 Book", "author": "Nobody"}))
+    return records, raw_lines
+
+
+class TestLocalCatalogImportSearch(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.db = os.path.join(self.tmp.name, "catalog.db")
+        self.records, self.raw_lines = _local_catalog_records()
+        self.dump = self._write_lines("main.jsonl", self.raw_lines)
+        self.import_result = local_catalog.import_dump_file(self.dump, db_path=self.db)
+        domain_patch = mock.patch.object(
+            domain_resolver, "get_primary_annas_domain",
+            return_value="annas-archive.pk",
+        )
+        domain_patch.start()
+        self.addCleanup(domain_patch.stop)
+
+    def _write_lines(self, name, lines):
+        path = os.path.join(self.tmp.name, name)
+        with open(path, "w", encoding="utf-8") as fh:
+            for line in lines:
+                fh.write(line + "\n")
+        return path
+
+    def _subdir_db(self, sub):
+        path = os.path.join(self.tmp.name, sub, "catalog.db")
+        return path
+
+    def test_import_plain_jsonl_counts_and_stats(self):
+        # 7 valid + 1 malformed JSON + 1 missing-MD5 record.
+        self.assertEqual(self.import_result, {"seen": 9, "imported": 7, "skipped": 2})
+        stats = local_catalog.get_catalog_stats(db_path=self.db)
+        self.assertTrue(stats["exists"])
+        self.assertEqual(stats["books"], 7)
+        # (isbn, md5) pairs: Dune PDF 2 + Dune EPUB 1 + Terraform 1 + C++ 1.
+        self.assertEqual(stats["isbns"], 5)
+        self.assertEqual(stats["path"], self.db)
+        self.assertGreater(stats["size_bytes"], 0)
+
+    def test_catalog_meta_updated(self):
+        import sqlite3
+        conn = sqlite3.connect(self.db)
+        try:
+            meta = dict(conn.execute("SELECT key, value FROM catalog_meta").fetchall())
+        finally:
+            conn.close()
+        self.assertIn("updated_at", meta)
+        self.assertEqual(meta.get("imported_files"), "1")
+
+    @unittest.skipUnless(shutil.which("zstd"), "zstd binary not available")
+    def test_import_zst_streaming(self):
+        zst_path = os.path.join(self.tmp.name, "main.jsonl.zst")
+        subprocess.run(
+            ["zstd", "-f", "-q", self.dump, "-o", zst_path], check=True
+        )
+        db2 = self._subdir_db("zstd")
+        result = local_catalog.import_dump_file(zst_path, db_path=db2)
+        self.assertEqual(result["imported"], 7)
+        out = local_catalog.search_local_catalog("Dune", db_path=db2)
+        self.assertEqual(out["status"], "ok")
+        self.assertEqual(len(out["results"]), 3)
+
+    def test_import_gz_streaming(self):
+        gz_path = os.path.join(self.tmp.name, "main.jsonl.gz")
+        with gzip.open(gz_path, "wt", encoding="utf-8") as fh:
+            for line in self.raw_lines:
+                fh.write(line + "\n")
+        db2 = self._subdir_db("gz")
+        result = local_catalog.import_dump_file(gz_path, db_path=db2)
+        self.assertEqual(result["imported"], 7)
+
+    def test_import_formats_filter(self):
+        db2 = self._subdir_db("fmt")
+        result = local_catalog.import_dump_file(
+            self.dump, db_path=db2, formats={"PDF", "EPUB"}
+        )
+        # Only the MOBI Dune is filtered out of the 7 valid records.
+        self.assertEqual(result["imported"], 6)
+        self.assertEqual(local_catalog.get_catalog_stats(db_path=db2)["books"], 6)
+        out = local_catalog.search_local_catalog("Dune", db_path=db2)
+        self.assertNotIn("MOBI", {r["extension"] for r in out["results"]})
+
+    def test_import_languages_filter(self):
+        db2 = self._subdir_db("lang")
+        result = local_catalog.import_dump_file(
+            self.dump, db_path=db2, languages={"en"}
+        )
+        # Only the Spanish Quijote is filtered out; "en" matches
+        # "en" and "english" (the C++ book) records.
+        self.assertEqual(result["imported"], 6)
+        out = local_catalog.search_local_catalog("Quijote", db_path=db2)
+        self.assertEqual(out["results"], [])
+        out_cpp = local_catalog.search_local_catalog("Programming", db_path=db2)
+        self.assertEqual(len(out_cpp["results"]), 1)
+
+    def test_import_limit(self):
+        db2 = self._subdir_db("limit")
+        result = local_catalog.import_dump_file(self.dump, db_path=db2, limit=2)
+        self.assertEqual(result["seen"], 2)
+        self.assertEqual(result["imported"], 2)
+
+    def test_reimport_upserts_without_duplicates(self):
+        local_catalog.import_dump_file(self.dump, db_path=self.db)
+        self.assertEqual(local_catalog.get_catalog_stats(db_path=self.db)["books"], 7)
+        out = local_catalog.search_local_catalog("Dune", db_path=self.db)
+        md5s = [r["md5"] for r in out["results"]]
+        self.assertEqual(len(md5s), len(set(md5s)))
+        meta_stats = local_catalog.get_catalog_stats(db_path=self.db)
+        self.assertEqual(meta_stats["isbns"], 5)
+
+    def test_search_missing_db_is_empty_and_creates_nothing(self):
+        missing = os.path.join(self.tmp.name, "nope", "catalog.db")
+        out = local_catalog.search_local_catalog("Dune", db_path=missing)
+        self.assertEqual(out, {"results": [], "status": "empty"})
+        self.assertFalse(os.path.exists(missing))
+        stats = local_catalog.get_catalog_stats(db_path=missing)
+        self.assertEqual(
+            stats,
+            {"exists": False, "books": 0, "isbns": 0, "size_bytes": 0, "path": missing},
+        )
+
+    def test_search_fts_title_and_author(self):
+        out = local_catalog.search_local_catalog("Dune", db_path=self.db)
+        self.assertEqual(out["status"], "ok")
+        self.assertEqual(len(out["results"]), 3)
+        out = local_catalog.search_local_catalog("Frank Herbert", db_path=self.db)
+        self.assertEqual(len(out["results"]), 3)
+        out = local_catalog.search_local_catalog("Brikman", db_path=self.db)
+        self.assertEqual([r["title"] for r in out["results"]],
+                         ["Terraform: Up and Running"])
+
+    def test_search_isbn13_hyphenated_and_isbn10(self):
+        out13 = local_catalog.search_local_catalog("9780441172719", db_path=self.db)
+        self.assertEqual({r["md5"] for r in out13["results"]}, {"a" * 32, "b" * 32})
+        out_hyph = local_catalog.search_local_catalog(
+            "978-0-441-17271-9", db_path=self.db
+        )
+        self.assertEqual({r["md5"] for r in out_hyph["results"]}, {"a" * 32, "b" * 32})
+        out10 = local_catalog.search_local_catalog("0441172717", db_path=self.db)
+        self.assertEqual([r["md5"] for r in out10["results"]], ["a" * 32])
+
+    def test_search_special_punctuation_no_fts_error(self):
+        cpp = local_catalog.search_local_catalog("C++", db_path=self.db)
+        self.assertEqual(len(cpp["results"]), 1)
+        self.assertIn("C++", cpp["results"][0]["title"])
+        oreilly = local_catalog.search_local_catalog("O'Reilly", db_path=self.db)
+        self.assertEqual(len(oreilly["results"]), 1)
+        self.assertIn("O'Reilly", oreilly["results"][0]["author"])
+        colon = local_catalog.search_local_catalog("Terraform: Up", db_path=self.db)
+        self.assertEqual(len(colon["results"]), 1)
+        self.assertEqual(colon["results"][0]["extension"], "EPUB")
+
+    def test_search_fts_or_fallback(self):
+        # >2 tokens, AND matches nothing; OR fallback must still find Dune.
+        out = local_catalog.search_local_catalog(
+            "Dune Frank Nonexistentword Zzznohit", db_path=self.db
+        )
+        self.assertEqual(out["status"], "ok")
+        self.assertEqual(len(out["results"]), 3)
+
+    def test_search_preferred_format_pdf_plus_epub(self):
+        out = local_catalog.search_local_catalog(
+            "Dune", preferred_format="PDF+EPUB", db_path=self.db
+        )
+        self.assertEqual({r["extension"] for r in out["results"]}, {"PDF", "EPUB"})
+        self.assertEqual(len(out["results"]), 2)
+        self.assertNotIn("note", out)
+        out_all = local_catalog.search_local_catalog("Dune", "ALL", db_path=self.db)
+        self.assertEqual(len(out_all["results"]), 3)
+
+    def test_search_format_fallback_note(self):
+        out = local_catalog.search_local_catalog(
+            "Terraform: Up", preferred_format="PDF", db_path=self.db
+        )
+        self.assertEqual([r["extension"] for r in out["results"]], ["EPUB"])
+        self.assertEqual(
+            out.get("note"),
+            "No PDF in local catalog — showing available formats",
+        )
+
+    def test_search_result_shape_and_downloadable(self):
+        out = local_catalog.search_local_catalog("9780441172719", db_path=self.db)
+        pdf = next(r for r in out["results"] if r["extension"] == "PDF")
+        self.assertEqual(pdf["source"], "annas_local")
+        self.assertEqual(pdf["url"], "https://annas-archive.pk/md5/" + "a" * 32)
+        self.assertEqual(pdf["md5"], "a" * 32)
+        self.assertIn("9780441172719", pdf["isbn"])
+        self.assertIn("0441172717", pdf["isbn"])
+        self.assertEqual(pdf["size_bytes"], 2000000)
+        self.assertTrue(pdf["size"].endswith("MB"))
+        self.assertEqual(pdf["year"], "1965")
+        self.assertTrue(pdf["downloadable"])
+
+        mobi = next(
+            r for r in local_catalog.search_local_catalog(
+                "Dune", db_path=self.db)["results"]
+            if r["extension"] == "MOBI"
+        )
+        self.assertIsNone(mobi["size_bytes"])
+        self.assertEqual(mobi["size"], "")
+        self.assertTrue(mobi["downloadable"])
+
+        huge = local_catalog.search_local_catalog(
+            "Huge Manual", db_path=self.db)["results"][0]
+        self.assertFalse(huge["downloadable"])
+        self.assertEqual(huge["size_bytes"], 3 * 1024 * 1024 * 1024)
+
+    def test_download_book_dispatches_annas_local_to_libgen(self):
+        book = {
+            "title": "Dune", "extension": "PDF", "source": "annas_local",
+            "md5": "a" * 32,
+            "url": "https://annas-archive.pk/md5/" + "a" * 32,
+        }
+        sentinel = ("/tmp/Dune.pdf", "Dune.pdf", 123)
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(
+                 data_fetcher, "download_libgen_book", return_value=sentinel
+             ) as mocked:
+            result = data_fetcher.download_book(book, dest_dir=tmp)
+        self.assertIs(result, sentinel)
+        mocked.assert_called_once_with(book, tmp)
+
+
+class TestImportCatalogCLI(unittest.TestCase):
+    def test_main_imports_with_filters_and_stats(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dump = os.path.join(tmp, "dump.jsonl")
+            db = os.path.join(tmp, "catalog.db")
+            with open(dump, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({
+                    "md5": "a" * 32, "title": "CLI Book", "extension": "pdf",
+                    "language": "en",
+                }) + "\n")
+                fh.write(json.dumps({
+                    "md5": "b" * 32, "title": "Libro CLI", "extension": "epub",
+                    "language": "es",
+                }) + "\n")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = import_catalog.main(
+                    [dump, "--db", db, "--formats", "pdf,epub", "--langs", "en"]
+                )
+            self.assertEqual(rc, 0)
+            self.assertIn("imported=1", out.getvalue())
+            self.assertEqual(local_catalog.get_catalog_stats(db_path=db)["books"], 1)
+
+            out2 = io.StringIO()
+            with contextlib.redirect_stdout(out2):
+                rc2 = import_catalog.main(["--db", db, "--stats"])
+            self.assertEqual(rc2, 0)
+            self.assertIn("1 books", out2.getvalue())
+
+            out3 = io.StringIO()
+            with contextlib.redirect_stdout(out3):
+                rc3 = import_catalog.main(
+                    ["--db", os.path.join(tmp, "missing.db"), "--stats"]
+                )
+            self.assertEqual(rc3, 0)
+            self.assertIn("not imported yet", out3.getvalue())
+
+
+class TestBotLocalCatalog(unittest.TestCase):
+    def test_annas_local_badge_rendered(self):
+        book = make_book(
+            1, title="Dune", source="annas_local",
+            url="https://annas-archive.pk/md5/" + "a" * 32,
+        )
+        text, _markup = bot.render_search_page(make_state([book]), 0)
+        self.assertIn("🗂 Anna's Catalog", text)
+
+    def test_status_text_shows_local_catalog_books(self):
+        snapshot = {
+            "annas": [("annas-archive.pk", "UP")],
+            "libgen": [("libgen.li", "UP")],
+            "updated_at": 123.0,
+            "sources": {},
+        }
+        text = bot._build_status_text(
+            snapshot, True,
+            catalog_stats={
+                "exists": True, "books": 125400, "isbns": 90000,
+                "size_bytes": 42 * 1024 * 1024, "path": "/tmp/catalog.db",
+            },
+        )
+        self.assertIn("<b>🗂 Local catalog:</b>", text)
+        self.assertIn("125,400 books", text)
+        self.assertIn("42.0 MB", text)
+
+    def test_status_text_shows_not_imported(self):
+        snapshot = {"annas": [], "libgen": [], "updated_at": 0.0, "sources": {}}
+        text = bot._build_status_text(
+            snapshot, False,
+            catalog_stats={"exists": False, "books": 0, "size_bytes": 0},
+        )
+        self.assertIn("not imported yet — run import_catalog.py", text)
+
+
+class TestBotLocalCatalogSearchFlow(unittest.IsolatedAsyncioTestCase):
+    def _make_update(self, text):
+        update = mock.MagicMock()
+        update.effective_user.id = 42
+        update.effective_chat.id = 42
+        update.message.text = text
+        sent = mock.MagicMock()
+        sent.edit_text = mock.AsyncMock()
+        update.message.reply_text = mock.AsyncMock(return_value=sent)
+        return update, sent
+
+    async def test_execute_search_merges_local_dedupes_preferring_libgen(self):
+        update, _sent = self._make_update("Dune")
+        context = make_context()
+        libgen_book = make_book(1, title="Dune", md5="a" * 32, source="libgen")
+        local_same_md5 = make_book(
+            2, title="Dune", md5="a" * 32, source="annas_local",
+            url="https://annas-archive.pk/md5/" + "a" * 32,
+        )
+        local_unique = make_book(
+            3, title="Dune Unique Local", md5="b" * 32, source="annas_local",
+            url="https://annas-archive.pk/md5/" + "b" * 32,
+        )
+        with mock.patch.object(bot.profile_store, "get_profile", return_value={"format": "ALL", "sort_by": "relevance"}), \
+             mock.patch.object(bot.profile_store, "get_format", return_value="ALL"), \
+             mock.patch.object(bot.profile_store, "get_sort", return_value="relevance"), \
+             mock.patch.object(bot.data_fetcher, "libgen_search_books", return_value={"results": [libgen_book], "domain": "libgen.li", "status": "ok"}), \
+             mock.patch.object(bot.data_fetcher, "annas_search_books", return_value={"results": [], "domain": "annas-archive.pk", "status": "protected", "search_url": "https://annas-archive.pk/search?q=Dune"}), \
+             mock.patch.object(bot.data_fetcher, "gutendex_search_books", return_value={"results": [], "status": "ok"}), \
+             mock.patch.object(bot.data_fetcher, "openlibrary_search_books", return_value={"results": [], "status": "ok"}), \
+             mock.patch.object(bot.local_catalog, "search_local_catalog", return_value={"results": [local_same_md5, local_unique], "status": "ok"}) as local_search:
+            await bot.handle_message(update, context)
+        local_search.assert_called_once_with("Dune", "ALL")
+        self.assertEqual(len(context.user_data["searches"]), 1)
+        state = next(iter(context.user_data["searches"].values()))
+        primary = state["primary_results"]
+        same_md5 = [b for b in primary if b.get("md5") == "a" * 32]
+        self.assertEqual(len(same_md5), 1)
+        self.assertEqual(same_md5[0]["source"], "libgen")
+        self.assertTrue(
+            any(b.get("source") == "annas_local" and b.get("md5") == "b" * 32
+                for b in primary)
+        )
+        self.assertEqual(state.get("local_catalog_status"), "ok")
 
 
 if __name__ == "__main__":

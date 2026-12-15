@@ -5,6 +5,7 @@
 ## Features
 
 - 🔍 **Search concurrently** across LibGen (non-fiction + fiction), Anna's Archive, Gutendex, and Open Library.
+- 🗂 **Local offline catalog** (`local_catalog.py`): a lightweight SQLite + FTS5 database (`CATALOG_DB`, default `/mnt/HDD_WD/archivia/catalog.db`) built from official Anna's Archive AAC metadata dumps (`zlib3_records`, `libgenli_records`, ...). Import with `./venv/bin/python import_catalog.py /mnt/HDD_WD/archivia/dumps/*.zst --formats pdf,epub,mobi --langs en,es` — dumps (`.jsonl`, `.jsonl.gz`, `.jsonl.zst`) are streamed line-by-line at low constant memory, never loaded whole into RAM. Local hits (`🗂 Anna's Catalog`) merge into search results (deduped by MD5, LibGen preferred) and download via LibGen by MD5 when mirrored. With no catalog imported, search is unaffected (zero overhead) and `/status` shows `not imported yet`.
 - 🎯 **Relevance ranking** (`ranking.py`): exact-title, ISBN, and token-coverage scoring with a newest-first tie-break, plus a `📅 Newest` sort mode. Title/author are normalized accent- and case-insensitively.
 - 📄 **Per-user profile** (`/profile`): preferred format (`ALL` / `PDF` / `EPUB` / `MOBI`) and sort order (`relevance` / `newest`), stored in SQLite (`profiles.db`). First-time users pick a format before their first search, and that search then runs automatically.
 - 📑 **Pagination**: 5 results per page with ◀️/▶️ navigation, compact ⬇️ download buttons, a sort toggle, and a guaranteed message-length budget. Tapping a button on an older search message still downloads the correct book (searches are keyed by a short session id, capped at 10).
@@ -46,6 +47,7 @@
      ANNAS_DOMAINS=annas-archive.pk,annas-archive.gd
      LIBGEN_DOMAINS=libgen.li,libgen.gl
      DOMAIN_CACHE_TTL=21600
+      CATALOG_DB=/mnt/HDD_WD/archivia/catalog.db
      ```
 
 4. Tor is required for Anna's Archive and LibGen traffic from networks that block those domains:
@@ -75,6 +77,8 @@
 | `data_fetcher.py` | LibGen, Anna's Archive, Gutendex, and Open Library search + file downloads (thread-local Tor/direct sessions, explicit timeouts) |
 | `ranking.py` | Pure relevance scoring, sorting, and deduplication |
 | `profile_store.py` | Per-user format/sort persistence in SQLite |
+| `local_catalog.py` | Offline Anna's Archive metadata catalog: SQLite + FTS5 (external-content over `books`), streaming `.jsonl`/`.gz`/`.zst` importer, ISBN/FTS search |
+| `import_catalog.py` | CLI wrapper to import AAC dumps into `CATALOG_DB` (`--formats`, `--langs`, `--batch-size`, `--limit`, `--stats`) |
 
 ## Requirements
 

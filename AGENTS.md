@@ -46,6 +46,14 @@ Domains rotate, so they are discovered, not hardcoded:
 - `gutendex_search_books`: direct GET `https://gutendex.com/books?search=...`; picks EPUB (`application/epub+zip`), then MOBI (`application/x-mobipocket-ebook`), then HTML for `ALL`; `PDF` preference returns empty cleanly (Gutenberg serves no PDF). Downloadable only for EPUB/MOBI.
 - `openlibrary_search_books`: direct GET `https://openlibrary.org/search.json` (`limit=15`, fixed `fields=`); catalog entries only (`extension=''`, `downloadable=False`, `url=https://openlibrary.org<key>`). Shown after the primary results, or alone (with a LibGen/Anna's status note) when no downloadable results exist; appended only when primary results number fewer than 5, labeled `🏛 Open Library (catalog)`.
 
+## Local offline catalog (local_catalog.py / import_catalog.py)
+
+- SQLite + FTS5 catalog at `CATALOG_DB` (config, default `/mnt/HDD_WD/archivia/catalog.db`) over official Anna's Archive AAC dumps (`zlib3_records`, `libgenli_records`, `aa_derived_mirror_metadata`, ...). Tables: `books` (md5 PK), `book_isbns`, `catalog_meta` (`updated_at`, `imported_files`, `last_imported_file`), and `books_fts` as an **external-content** FTS5 table (`content='books'`, `tokenize='unicode61 remove_diacritics 2'`) kept in sync by insert/update/delete triggers; WAL + `synchronous=NORMAL`.
+- `extract_aac_record(obj)` is pure: accepts wrapped `{"aacid": "aacid__<collection>__...", "metadata": {...}}` or flat dicts; MD5 from `md5`/`md5_reported`/`file_unified_data.md5` (valid 32-hex or the record is skipped, as is any title-less record); author lists join with `, `; year 1000–2099 else 0; extension uppercased/dot-stripped; ISBNs cleaned/deduped from `isbns`/`isbn`/`isbn13`/`isbn10`/`identifier`.
+- Streaming import only — never load a dump into RAM: `.zst` pipes through `zstd -dc -- <path>`, `.gz` via `gzip.open(..., errors="replace")`, plain text otherwise. `import_dump_file` upserts in batches (default 5000), skips malformed lines, optionally filters `--formats`/`--langs` (`en` matches `en`/`eng`/`english`). CLI: `./venv/bin/python import_catalog.py dumps/*.zst --formats pdf,epub,mobi --langs en,es [--db PATH] [--limit N] [--stats]`.
+- `search_local_catalog(query, preferred_format)`: if the DB file does not exist it returns `{"results": [], "status": "empty"}` immediately (zero overhead — safe before any import). ISBN queries hit `book_isbns` exactly; other queries build a sanitized FTS5 query (each token double-quoted so `C++`, `O'Reilly`, colons cannot break FTS5 syntax), AND first with an OR fallback for >2 tokens, preferred-format filtering with an available-formats fallback note. Results are standard-shape with `source="annas_local"` and `url=https://<primary-annas-domain>/md5/<md5>`.
+- Wiring: `bot._execute_search` runs the local search concurrently with the other sources and merges it into the primary results through `ranking.dedupe_books` (LibGen first, so a shared MD5 keeps the LibGen entry); badge `🗂 Anna's Catalog`. `/status` shows `🗂 Local catalog: N books (size)` or `not imported yet — run import_catalog.py`. `data_fetcher.download_book` dispatches `annas_local` + MD5 to `download_libgen_book` (LibGen mirror by MD5 first; the bot's error path surfaces the live Anna's `/md5/<md5>` link otherwise).
+
 ## Ranking (ranking.py)
 
 Pure functions, heavily unit-tested: `normalize_text` (NFKD, accent/case-insensitive), `tokenize`, `extract_year` (1000–2099), `relevance_score` (ISBN exact match +120; exact title +100 / prefix +70 / substring +55; token coverage in title + author; small downloadable/year/author tie-breakers), `sort_results` (`relevance` or `newest`, never mutates input), `dedupe_books`.
@@ -76,7 +84,7 @@ GOTCHA: Python 3.14 removed auto-creation of the default asyncio event loop, whi
 ./venv/bin/python -m unittest discover -s tests -v
 ```
 
-`tests/test_archivia.py` covers domain parsing/blocklist, ranking/dedupe, profile migration, LibGen parsing/filter-before-dedupe, challenge detection, and bot rendering (HTML escaping, pagination, single-answer callbacks, log silencing) — all offline with mocks.
+`tests/test_archivia.py` covers domain parsing/blocklist, ranking/dedupe, profile migration, LibGen parsing/filter-before-dedupe, challenge detection, bot rendering (HTML escaping, pagination, single-answer callbacks, log silencing), and the local catalog (AAC record extraction, plain/`.gz`/`.zst` streaming import with format/language filters, FTS5/ISBN search incl. punctuation and format fallback, `annas_local` download dispatch, bot badge/merge/​status) — all offline with mocks and temp DBs.
 
 - Restarting the bot mid-poll is safe but may drop an in-flight update.
 - Educational-purpose project: respect copyright / ToS.
