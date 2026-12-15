@@ -3,3 +3,7 @@ venv/
 *.pyc
 .env
 .DS_Store
+*.db
+*.sqlite*
+*.log
+.agents/rules.json
