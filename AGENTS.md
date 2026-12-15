@@ -1,127 +1,82 @@
-# Archivia — Anna's Archive Telegram Bot — Project Context
+# Archivia — Telegram Book Search Bot — Project Context
 
 Read this before working on the repo.
 
 ## What it is
 
-Telegram bot to search books by title/author/ISBN and get download links
-from Anna's Archive. Runs 24/7 as systemd unit `archivia`.
+**Archivia** is a Telegram bot to search books by title/author/ISBN and download them. Every search runs concurrently against LibGen, Anna's Archive, Project Gutenberg (Gutendex), and Open Library (catalog-only). Results are relevance-ranked and paginated (5 per page). Runs 24/7 as systemd unit `archivia`.
 
 ## Stack
 
-- Python 3.14 (`bot.py`), python-telegram-bot 21.x style long polling
-- venv at ./venv; deps in requirements.txt
-- Token in `.env` (BOT_TOKEN=..., from @BotFather) — SECRET
+- Python 3.14 (`bot.py`), python-telegram-bot 21.x long polling, HTML parse mode everywhere (no other parse mode anywhere in `bot.py`; escape all user/book data with `html.escape`)
+- venv at `./venv`; deps in `requirements.txt` (includes `PySocks` for SOCKS5/Tor)
+- Token in `.env` next to `bot.py` (`BOT_TOKEN=...`, from @BotFather) — SECRET, never read/log/commit it
 
-## Networking — Tor (CRITICAL, as of 2026-08-31)
+## Networking — Tor (CRITICAL)
 
-Anna's Archive is DNS/network-blocked from this host's ISP. `data_fetcher.py`
-routes **all** requests through Tor SOCKS5 at `127.0.0.1:9050` (socks5h). The
-`requests` `Session` uses `socks5h://127.0.0.1:9050` proxies. Install via
-`sudo apt-get install -y tor`; service auto-starts. Verify: `ss -tlnp | grep 9050`
-and `curl --socks5-hostname 127.0.0.1:9050 https://check.torproject.org/api/ip`
-(expect `"IsTor":true`). If Tor is down the bot returns "No working domain found."
+Anna's Archive and LibGen are DNS/network-blocked from this host's ISP. `data_fetcher.py` uses thread-local `requests.Session`s: a Tor session (`socks5h://127.0.0.1:9050`, from `TOR_PROXY`) with a browser user-agent for Anna's/LibGen, and a direct session (no proxy) for Gutendex/Open Library. Install Tor with `sudo apt-get install -y tor`; verify with `ss -tlnp | grep 9050` and `curl --socks5-hostname 127.0.0.1:9050 https://check.torproject.org/api/ip`. `/status` runs a Tor health check (`check_tor_health`). Every network call has an explicit timeout; `data_fetcher` must not call `logging.basicConfig` at import time (`bot.py` owns logging and silences `httpx`/`httpcore` to WARNING so tokens never leak into logs).
 
-## Working domain / scraping (as of 2026-08-31)
+## Dynamic domain discovery (domain_resolver.py)
 
-- The bot's historical domains (`.li`, `.se`, `.pm`, `.org`) are all dead/blocked.
-- Current reachable mirror (no JS challenge via Tor): **`annas-archive.is`**.
-  `.gl`/`.pk`/`.gd` sit behind a DDoS-Guard JS challenge and are unreliable via Tor.
-- The site layout changed from `/md5/HASH` to **`/books/<id>-<slug>`** URLs, and
-  direct downloads now **require login/membership** (everything routes to `/account`).
-- `data_fetcher.py` parses result cards `div.flex.items-start` → title (`h3.font-bold`)
-  + meta (`div.text-sm`: "Author · year · FORMAT · size").
-- `search_books` returns each book's absolute URL (`/books/<id>-<slug>`), which
-  the bot links directly; downloads require an account (everything routes to
-  `/account`). `get_download_links(md5)` is only a debug helper now.
+Domains rotate, so they are discovered, not hardcoded:
+
+- Sources (direct HTTPS, no Tor, 10s timeout): English Wikipedia's Anna's Archive article wikitext (`fetch_wikipedia_annas_domains`) and open-slum.org status pages (`fetch_openslum_statuses`, Anna's + LibGen statuses).
+- Merge order: `ANNAS_DOMAINS` / `LIBGEN_DOMAINS` env overrides → Wikipedia / open-slum → built-in defaults (`annas-archive.pk/.gd/.gl`; `libgen.li/.gl/.la/.bz/.vg`).
+- Ranking by status `UP(0) > DEGRADED(1) > PROTECTED(2) > UNKNOWN(3) > DOWN(4)`; `mark_domain_failed(kind, domain)` demotes a mirror for the current cache window. Cache TTL is `DOMAIN_CACHE_TTL` (default 6h), guarded by a `threading.Lock`.
+- `software.annas-archive.*` is not a search mirror and is excluded. LibGen Randombook mirrors (`libgen.pw/.me/.xyz`) are excluded from the LibGen list.
+- **Phishing blocklist:** `annas-archive.is`, `annas-archive.cc`, and `annas-archive.su` are scam clones (this repo previously hardcoded `.is` — that was wrong and has been removed). They are in `PHISHING_BLOCKLIST` and must never be contacted or linked, even if a source returns them.
+- `/status` shows the live snapshot (`get_status_snapshot`) plus Tor health, with a 🔄 Refresh button (`st:refresh`).
+
+## Anna's Archive searching (data_fetcher.annas_search_books)
+
+- Tries up to 2 candidate domains via Tor, building URLs with `build_annas_search_url(domain, query, preferred_format)` (`q=` URL-encoded, plus `ext=` for PDF/EPUB/MOBI).
+- Parses `/md5/<32hex>` result cards (older `/books/<id>-<slug>` cards are a fallback), filters by format, then dedupes.
+- **Never bypass anti-bot protection.** If a domain returns 403/429/503 or a DDoS-Guard/Cloudflare challenge page (`is_challenge_page`), the result status is `protected` and the bot surfaces the official search URL button (`🌐 Search on Anna's Archive (<live_domain>)`) instead of trying to get past the challenge. Downloads on Anna's Archive are login-gated; results are link-only.
+
+## LibGen searching and downloads (data_fetcher.libgen_search_books)
+
+- Tries mirrors from `domain_resolver.get_libgen_domains()` in ranked order; a mirror that fails (error, non-200, or challenge) is demoted via `mark_domain_failed("libgen", domain)` and the next mirror is tried.
+- On the working mirror it fetches BOTH `topics[]=l` (non-fiction) and `topics[]=f` (fiction) with `objects[]=f`, `res=50`.
+- CRITICAL GOTCHA (verified 2026-09-01): the search **MUST send the columns as one comma-joined param `columns[]=t,a`**. Sending two separate `columns[]` params silently breaks title search on libgen.li.
+- Row parsing must NOT drop format variants by title: parse every row, filter by the preferred format FIRST, then dedupe with `ranking.dedupe_books` (by md5, else title+author+extension+source). (Dropping by title during parsing used to lose the PDF row when an EPUB row for the same title came first.)
+- Downloads: `download_book` dispatches LibGen books to `download_libgen_book`, which tries the book's `libgen_domain` first, then resolver fallbacks: `ads.php?md5=` → `get.php?md5=...&key=...` → stream to `/tmp` with a `.part` atomic rename. `MAX_DOWNLOAD_BYTES` (48 MB) is enforced from metadata and while streaming. Direct `download_url` books (Gutendex EPUB/MOBI) stream via the direct session the same way.
+
+## Gutendex and Open Library
+
+- `gutendex_search_books`: direct GET `https://gutendex.com/books?search=...`; picks EPUB (`application/epub+zip`), then MOBI (`application/x-mobipocket-ebook`), then HTML for `ALL`; `PDF` preference returns empty cleanly (Gutenberg serves no PDF). Downloadable only for EPUB/MOBI.
+- `openlibrary_search_books`: direct GET `https://openlibrary.org/search.json` (`limit=15`, fixed `fields=`); catalog entries only (`extension=''`, `downloadable=False`, `url=https://openlibrary.org<key>`). Shown after the primary results, or alone (with a LibGen/Anna's status note) when no downloadable results exist; appended only when primary results number fewer than 5, labeled `🏛 Open Library (catalog)`.
+
+## Ranking (ranking.py)
+
+Pure functions, heavily unit-tested: `normalize_text` (NFKD, accent/case-insensitive), `tokenize`, `extract_year` (1000–2099), `relevance_score` (ISBN exact match +120; exact title +100 / prefix +70 / substring +55; token coverage in title + author; small downloadable/year/author tie-breakers), `sort_results` (`relevance` or `newest`, never mutates input), `dedupe_books`.
+
+## Profile / preferences (profile_store.py)
+
+- SQLite `profiles.db`: `profiles(user_id, format, updated_at)` plus migrated `sort_by TEXT NOT NULL DEFAULT 'relevance'` (idempotent `PRAGMA table_info` migration in `_connect`, so legacy DBs upgrade in place). All functions accept `db_path=None` for tests with temp DBs.
+- `VALID_FORMATS = [ALL, PDF, EPUB, MOBI]`, `VALID_SORTS = [relevance, newest]`; invalid values raise `ValueError`.
+- `/profile` inline keyboard: format row (`📚 ALL`, `📄 PDF`, `📖 EPUB`, `📱 MOBI`, current marked ✅), sort row (`🎯 Relevance`, `📅 Newest`), and `🔄 Reset defaults` (sets ALL + relevance). `clear(user_id)` deletes the row; the ALL button is the in-UI way back to unfiltered results — users must never get stuck in a format loop.
+- Before the first search, a user with no profile is asked to pick a format; the pending query is stored in `context.user_data['pending_query']` and runs automatically once they pick (`fmt:<FMT>` callback).
+
+## Bot UI / callbacks (bot.py)
+
+- 100% HTML parse mode (see Stack). `render_search_page(state, page)` is a pure helper guaranteeing `<= 3900` chars (titles/URLs truncated adaptively), 5 per page, compact `⬇️ N` download buttons (`dl:<sid>:<idx>`, ≤5 per row), nav + sort toggle (`pg:<sid>:<page>`, `so:<sid>:<mode>`, `noop`), and the Anna's Archive URL-button row.
+- Searches live in `context.user_data['searches']` (OrderedDict, capped at 10, 6-char hex sid) so buttons on older messages still resolve to the right book.
+- Single `query.answer()` per callback: the dispatcher never answers unconditionally; each specific handler answers exactly once. Callback families: `fmt:`, `srt:`, `pg:`, `so:`, `dl:`, `st:refresh`, `reset:defaults`, `noop`.
+- Logging silences `httpx`/`httpcore` to WARNING immediately after `basicConfig` so bot tokens cannot leak via request URLs.
 
 ## Systemd service
 
-Unit: `/etc/systemd/system/archivia.service` (User=ivanms, WorkingDirectory
-`/srv/web-apps/Annas-Archive-Telegram-Bot`, After=tor.service).
-Manage:
-- Restart: `sudo systemctl restart archivia`
-- Logs: `journalctl -u archivia -f`
+Unit: `/etc/systemd/system/archivia.service` (User=ivanms, WorkingDirectory `/srv/web-apps/archivia`, After=tor.service). Manage with `sudo systemctl restart archivia`; logs via `journalctl -u archivia -f`.
 
-GOTCHA: Python 3.14 removed auto-creation of the default asyncio event loop, which
-breaks PTB 21.x `run_polling()` (crashes with "There is no current event loop").
-`bot.py` fixes this by creating/setting a loop before `run_polling()`. If you see
-that error, the loop setup was removed.
+GOTCHA: Python 3.14 removed auto-creation of the default asyncio event loop, which breaks PTB 21.x `run_polling()`. `bot.py` creates/sets a loop before `run_polling()` — keep that (single top-level `import asyncio`).
 
-## Libgen results (2026-09-01)
+## Tests
 
-- Bot searches **Libgen (`libgen.li`)** and **Anna's Archive** for every query
-  and displays **both, labeled with their source** — Libgen on top (prioritized),
-  Anna's Archive below. No more silent single-source fallback.
-- `data_fetcher.libgen_search_books(query, preferred_format)` fetches
-  `https://libgen.li/index.php` via Tor with `objects[]=f` (file rows) and
-  `topics[]=l` (Libgen non-fiction) first, then `topics[]=f` (Fiction) if empty.
-  This avoids the Scientific-Articles topic that pollutes loose queries.
-- CRITICAL GOTCHA (verified 2026-09-01): the search **MUST send the columns as one
-  comma-joined param `columns[]=t,a`**. Sending them as two separate params
-  (`columns[]=t&columns[]=a`) silently BREAKS title search on libgen.li — known
-  books (e.g. edition.php?id=138240955, "Hands-On Machine Learning") return 0
-  rows. With the joined form, titles AND authors both match.
-- Row parsing: title anchor → `edition.php?id=` (the browsable book download
-  page); md5 comes from the `ads.php?md5=<32hex>` mirror badge. Deduped by title,
-  capped at 20. Returns dicts with `source='libgen'`, `url` = absolute edition page.
-- UI: results show **both sources, each labeled in the message text** — a Libgen
-  block on top (prioritized), then an Anna's Archive block. Each result is a
-  **hyperlinked title** (HTML `<a href>` → the book page). Both blocks are sorted
-  **newest first by year** (`bot._year_key`; unknown/empty years last). If a
-  source has no matches it states "no **<FORMAT>** results for this query".
-  Libgen results carry an **⬇️ Download button** (see "Libgen auto-download"
-  below); **Anna's Archive** results stay link-only (downloads are login-gated).
-- Note: some titles only exist on other topics (scientific articles `a`, etc.)
-  and won't appear — by design.
+```bash
+./venv/bin/python -m unittest discover -s tests -v
+```
 
-## Libgen auto-download (2026-09-02)
-
-- Each displayed Libgen result (`L1..L10`) gets an inline button
-  `⬇️ Download L#N` (callback `dl_L#N`). Tapping it makes the bot fetch the
-  actual file through Tor and send it to the user as a Telegram **document**.
-- Flow (VERIFIED 2026-09-02 on libgen.li): fetch `ads.php?md5=<md5>` → parse the
-  `get.php?md5=<md5>&key=<KEY>` link (libgen.li's no-login direct file URL) →
-  stream it to `/tmp/archivia_<md5>_<title>.<ext>` → `send_document`.
-- `data_fetcher.download_libgen_book(book)` returns `(path, filename, size)` and
-  raises `data_fetcher.DownloadError` on failure. `resolve_libgen_download_url(md5)`
-  does just the link resolution. `_get_retry()` retries flaky Tor fetches.
-- Limits: Telegram can't send documents > 50 MB, so `MAX_DOWNLOAD_BYTES` = 48 MB —
-  enforced both from the result's size string (`data_fetcher.parse_size_bytes`)
-  and while streaming. Buttons are omitted for results whose metadata already
-  shows > 48 MB. On failure the bot replies with the error + the book's edition
-  URL so the user can still get it in their own browser.
-- Books are keyed by short `L#N` indexes in `context.user_data['libgen_results']`
-  (6-byte callback data — well under the 64-byte Telegram cap; keep it that way).
-- libgen.li over Tor is flaky: it has dropped streams mid-download during
-  testing. The downloader errors out cleanly and falls back to giving the link.
-- LIMITATION: libgen.li's search is otherwise just the site's own; some titles
-  still fall outside topics `l`/`f` (e.g. scientific articles topic `a`) and
-  won't appear — by design. (The earlier "0 for multi-word phrases" theory was
-  WRONG: the real cause was the `columns[]` param form, fixed above.)
-
-## Folder structure / gotchas
-
-- bot.py: entry point, handlers, inline buttons UI
-- data_fetcher.py: Anna's Archive + Libgen search, Libgen file download, download-link queries (via Tor)
-- profile_store.py: per-user preferred-file-format persistence (SQLite `profiles.db`)
-- config.py: reads .env
-
-## Profile / format preference (2026-08-31)
-- Each user has a preferred file format (PDF / EPUB / MOBI), stored in
-  `/srv/web-apps/Annas-Archive-Telegram-Bot/profiles.db` keyed by Telegram user_id.
-- Before the first search, the bot asks the user to pick a format (inline buttons,
-  callback `fmt_<FORMAT>` / `fmt_clear`).
-- `search_books(query, preferred_format)` filters results to only that format
-  (matches on the `extension` field, case-insensitive).
-- `/profile` command shows/changes/clears the format. `profile_store` API:
-  `get_format(user_id)`, `set_format(user_id, fmt)`, `clear(user_id)`.
-  Only formats in `profile_store.VALID_FORMATS` are accepted.
-
-GOTCHA: buttons are used by `/profile` (callback `fmt_<FORMAT>` / `fmt_clear`)
-and by Libgen search results (callback `dl_L#N` → `handle_download_callback`).
-Download state lives in `context.user_data['libgen_results']` (short `L#N` keys).
+`tests/test_archivia.py` covers domain parsing/blocklist, ranking/dedupe, profile migration, LibGen parsing/filter-before-dedupe, challenge detection, and bot rendering (HTML escaping, pagination, single-answer callbacks, log silencing) — all offline with mocks.
 
 - Restarting the bot mid-poll is safe but may drop an in-flight update.
 - Educational-purpose project: respect copyright / ToS.
-
