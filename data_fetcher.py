@@ -130,13 +130,24 @@ def _clean_domain_value(domain) -> str:
     return value
 
 
+def _allowed_formats(preferred_format):
+    """Return a set of uppercase extensions allowed by preferred_format, or None for ALL."""
+    fmt = str(preferred_format or "").strip().upper()
+    if not fmt or fmt == "ALL":
+        return None
+    parts = [p.strip() for p in re.split(r"[+,/]", fmt) if p.strip()]
+    return set(parts) if parts else None
+
+
 def build_annas_search_url(domain: str, query: str, preferred_format=None) -> str:
     clean_domain = _clean_domain_value(domain)
     quoted = urllib.parse.quote_plus(str(query or ""))
     url = f"https://{clean_domain}/search?q={quoted}"
-    fmt = str(preferred_format or "").strip().upper()
-    if fmt in ("PDF", "EPUB", "MOBI"):
-        url += f"&ext={fmt.lower()}"
+    allowed = _allowed_formats(preferred_format)
+    if allowed and len(allowed) == 1:
+        only = next(iter(allowed))
+        if only in ("PDF", "EPUB", "MOBI"):
+            url += f"&ext={only.lower()}"
     return url
 
 
@@ -407,8 +418,9 @@ def annas_search_books(query: str, preferred_format=None) -> dict:
         results = _parse_annas_md5_cards(soup, domain)
         if not results:
             results = _parse_annas_book_cards(soup, domain)
-        if fmt and fmt != "ALL":
-            results = [r for r in results if (r.get("extension") or "").upper() == fmt]
+        allowed = _allowed_formats(preferred_format)
+        if allowed:
+            results = [r for r in results if (r.get("extension") or "").upper() in allowed]
         results = ranking.dedupe_books(results)
         return {
             "results": results,
@@ -599,9 +611,10 @@ def libgen_search_books(query: str, preferred_format=None) -> dict:
 
         note = ""
         resolved_title = ""
-        if fmt and fmt != "ALL":
+        allowed = _allowed_formats(preferred_format)
+        if allowed:
             filtered = [
-                r for r in raw_results if (r.get("extension") or "").upper() == fmt
+                r for r in raw_results if (r.get("extension") or "").upper() in allowed
             ]
             # An ISBN often identifies one specific edition/format (e.g. EPUB ISBN
             # while the user's profile asks for PDF). When the ISBN matched in another
@@ -613,21 +626,24 @@ def libgen_search_books(query: str, preferred_format=None) -> dict:
                 matched_ext = (matched.get("extension") or "").upper()
                 base_title = _strip_edition_suffix(matched_title)
                 resolved_title = base_title or matched_title
-                sibling_pdf = []
+                sibling_matches = []
                 if base_title:
                     sib_rows, _ok, _fail = _libgen_query_mirror(
                         session, domain, base_title, "t,a", topics=("l", "f")
                     )
-                    sibling_pdf = [
-                        r for r in sib_rows if (r.get("extension") or "").upper() == fmt
+                    sibling_matches = [
+                        r for r in sib_rows if (r.get("extension") or "").upper() in allowed
                     ]
-                if sibling_pdf:
-                    all_results = sibling_pdf
+                if sibling_matches:
+                    all_results = sibling_matches
                     ext_info = f" ({matched_ext})" if matched_ext else ""
                     note = f'ISBN {isbn} matched "{matched_title}"{ext_info} — showing {fmt} editions'
                 else:
                     all_results = raw_results
                     note = f"No {fmt} found for ISBN {isbn} — showing available formats"
+            elif not filtered and raw_results:
+                all_results = raw_results
+                note = f"No {fmt} found — showing available formats"
             else:
                 all_results = filtered
         else:
@@ -645,8 +661,8 @@ def libgen_search_books(query: str, preferred_format=None) -> dict:
 
 
 def gutendex_search_books(query: str, preferred_format=None) -> dict:
-    fmt = str(preferred_format or "").strip().upper()
-    if fmt == "PDF":
+    allowed = _allowed_formats(preferred_format)
+    if allowed is not None and not (allowed & {"EPUB", "MOBI", "HTML"}):
         return {"results": [], "status": "ok"}
     try:
         response = _get_direct_session().get(
@@ -665,13 +681,20 @@ def gutendex_search_books(query: str, preferred_format=None) -> dict:
         logger.warning(f"[gutendex] Invalid response: {exc}")
         return {"results": [], "status": "unavailable"}
 
-    if fmt == "EPUB":
-        preference = [("application/epub+zip", "EPUB")]
-    elif fmt == "MOBI":
-        preference = [
-            ("application/x-mobipocket-ebook", "MOBI"),
-            ("application/x-mobipocket", "MOBI"),
-        ]
+    if allowed is not None:
+        preference = []
+        if "EPUB" in allowed:
+            preference.append(("application/epub+zip", "EPUB"))
+        if "MOBI" in allowed:
+            preference.extend([
+                ("application/x-mobipocket-ebook", "MOBI"),
+                ("application/x-mobipocket", "MOBI"),
+            ])
+        if "HTML" in allowed:
+            preference.extend([
+                ("text/html", "HTML"),
+                ("text/html; charset=utf-8", "HTML"),
+            ])
     else:
         preference = [
             ("application/epub+zip", "EPUB"),

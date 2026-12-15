@@ -3,7 +3,7 @@ import time
 import os
 
 DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "profiles.db")
-VALID_FORMATS = ["ALL", "PDF", "EPUB", "MOBI"]
+VALID_FORMATS = ["ALL", "PDF+EPUB", "PDF", "EPUB", "MOBI"]
 VALID_SORTS = ["relevance", "newest"]
 
 

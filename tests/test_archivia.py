@@ -458,6 +458,41 @@ class TestLibgenSearch(unittest.TestCase):
         self.assertEqual(result["domain"], "libgen.li")
         mark_failed.assert_called_with("libgen", "libgen.bad")
 
+    def test_pdf_plus_epub_and_format_fallback(self):
+        md5_pdf = "a" * 32
+        md5_epub = "b" * 32
+        md5_mobi = "c" * 32
+        html_mixed = (
+            "<table>"
+            + libgen_row("Book A", "Author", "2024", "5 MB", "pdf", md5_pdf)
+            + libgen_row("Book B", "Author", "2026", "4 MB", "epub", md5_epub)
+            + libgen_row("Book C", "Author", "2025", "3 MB", "mobi", md5_mobi)
+            + "</table>"
+        )
+        session = FakeSession(
+            lambda url, params, timeout: FakeResp(
+                200, text=html_mixed if params["topics[]"] == "l" else "<table></table>"
+            )
+        )
+        with mock.patch.object(data_fetcher, "_get_tor_session", return_value=session), \
+             mock.patch.object(domain_resolver, "get_libgen_domains", return_value=["libgen.gl"]):
+            res_both = data_fetcher.libgen_search_books("Book", "PDF+EPUB")
+        self.assertEqual(sorted(r["extension"] for r in res_both["results"]), ["EPUB", "PDF"])
+        self.assertNotIn("note", res_both)
+
+        # When only EPUB exists and user requests PDF, fall back to showing EPUB with a note
+        html_epub_only = "<table>" + libgen_row("Terraform at Scale", "Robert Glenn", "2026", "9 MB", "epub", md5_epub) + "</table>"
+        session2 = FakeSession(
+            lambda url, params, timeout: FakeResp(
+                200, text=html_epub_only if params["topics[]"] == "l" else "<table></table>"
+            )
+        )
+        with mock.patch.object(data_fetcher, "_get_tor_session", return_value=session2), \
+             mock.patch.object(domain_resolver, "get_libgen_domains", return_value=["libgen.gl"]):
+            res_fb = data_fetcher.libgen_search_books("Terraform at Scale", "PDF")
+        self.assertEqual([r["extension"] for r in res_fb["results"]], ["EPUB"])
+        self.assertIn("No PDF found", res_fb["note"])
+
     def test_unavailable_when_all_mirrors_fail(self):
         session = FakeSession(lambda url, params, timeout: FakeResp(503, text="down"))
         with mock.patch.object(data_fetcher, "_get_tor_session", return_value=session), \

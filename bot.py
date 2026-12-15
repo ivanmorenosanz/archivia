@@ -76,19 +76,23 @@ def _get_user_profile(user_id):
 
 
 def _format_keyboard(current_format=None, current_sort="relevance"):
-    format_row = []
     labels = {
         "ALL": "📚 ALL",
+        "PDF+EPUB": "📑 PDF+EPUB",
         "PDF": "📄 PDF",
         "EPUB": "📖 EPUB",
         "MOBI": "📱 MOBI",
     }
     current = str(current_format or "").upper()
-    for fmt in profile_store.VALID_FORMATS:
+
+    def make_fmt_btn(fmt):
         label = labels.get(fmt, fmt)
         if fmt == current:
             label = f"✅ {label}"
-        format_row.append(InlineKeyboardButton(label, callback_data=f"fmt:{fmt}"))
+        return InlineKeyboardButton(label, callback_data=f"fmt:{fmt}")
+
+    format_row_1 = [make_fmt_btn(f) for f in ("ALL", "PDF+EPUB") if f in profile_store.VALID_FORMATS]
+    format_row_2 = [make_fmt_btn(f) for f in ("PDF", "EPUB", "MOBI") if f in profile_store.VALID_FORMATS]
     sort = str(current_sort or "relevance").lower()
     relevance_label = "🎯 Relevance"
     newest_label = "📅 Newest"
@@ -101,7 +105,7 @@ def _format_keyboard(current_format=None, current_sort="relevance"):
         InlineKeyboardButton(newest_label, callback_data="srt:newest"),
     ]
     reset_row = [InlineKeyboardButton("🔄 Reset defaults", callback_data="reset:defaults")]
-    return [format_row, sort_row, reset_row]
+    return [format_row_1, format_row_2, sort_row, reset_row]
 
 
 def _profile_text(fmt, sort_by="relevance"):
@@ -603,7 +607,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "Anna's Archive, Project Gutenberg, and Open Library.\n\n"
         f"Your profile: format <b>{_esc(fmt_text)}</b>, sort <b>{_esc(sort_by)}</b>.\n\n"
         "Commands:\n"
-        "• <code>/profile</code> — set format (ALL / PDF / EPUB / MOBI) and sort order\n"
+        "• <code>/profile</code> — set format (ALL / PDF+EPUB / PDF / EPUB / MOBI) and sort order\n"
         "• <code>/status</code> — live domain and Tor status\n\n"
         "Send me a book title, author, or ISBN to get started."
     )
@@ -727,7 +731,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "Choose <b>ALL</b> for every format, or pick a specific one. "
             "You can change this anytime with <code>/profile</code>."
         )
-        markup = InlineKeyboardMarkup([_format_keyboard(None, sort_by)[0]])
+        markup = InlineKeyboardMarkup(_format_keyboard(None, sort_by)[:2])
         await update.message.reply_text(
             picker_text, reply_markup=markup, parse_mode="HTML", disable_web_page_preview=True
         )
