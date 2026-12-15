@@ -899,7 +899,13 @@ class TestBotCallbacks(unittest.IsolatedAsyncioTestCase):
             self.assertIn(path, context.bot.send_document.call_args.kwargs.get("caption", ""))
 
     async def test_download_callback_large_file_saves_to_disk_without_telegram_upload(self):
-        book = make_book(1, title="Terraform in Depth", size="58 MB", size_bytes=58 * 1024 * 1024)
+        book = make_book(
+            1,
+            title="Terraform in Depth",
+            size="58 MB",
+            size_bytes=58 * 1024 * 1024,
+            resolved_download_url="https://libgen.gl/get.php?md5=abc&key=XYZ",
+        )
         state = make_state([book])
         text, markup = bot.render_search_page(state, 0)
         self.assertIn("Terraform in Depth", text)
@@ -923,6 +929,9 @@ class TestBotCallbacks(unittest.IsolatedAsyncioTestCase):
             msg = context.bot.send_message.call_args.kwargs["text"]
             self.assertIn(path, msg)
             self.assertIn("58.0 MB", msg)
+            self.assertIn("https://libgen.gl/get.php?md5=abc&amp;key=XYZ", msg)
+            self.assertIn("Direct download", msg)
+            self.assertIn("Book page", msg)
             self.assertTrue(os.path.exists(path))
 
     def test_unique_dest_path_avoids_overwrite(self):

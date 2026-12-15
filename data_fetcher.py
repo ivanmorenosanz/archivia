@@ -984,6 +984,7 @@ def download_libgen_book(book, dest_dir=None):
 
     if not dl_url:
         raise DownloadError("No direct download link found for this book.")
+    book["resolved_download_url"] = dl_url
     return _stream_download(_get_tor_session(), dl_url, target_dir, md5, filename)
 
 

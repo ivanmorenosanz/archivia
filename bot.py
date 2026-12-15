@@ -918,6 +918,19 @@ def _human_size(num_bytes: int) -> str:
     return f"{int(value)} B"
 
 
+def _manual_links_line(book: dict) -> str:
+    direct = str(book.get("resolved_download_url") or book.get("download_url") or "").strip()
+    page = _book_url(book)
+    parts = []
+    if direct:
+        parts.append(f'<a href="{_esc_url(direct)}">Direct download</a>')
+    if page and page != direct:
+        parts.append(f'<a href="{_esc_url(page)}">Book page</a>')
+    if not parts:
+        return ""
+    return "\n\n🔗 Manual download: " + " · ".join(parts)
+
+
 async def handle_download_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     data = str(query.data or "")
@@ -942,12 +955,14 @@ async def handle_download_callback(update: Update, context: ContextTypes.DEFAULT
         await context.bot.send_chat_action(chat_id=chat_id, action="upload_document")
         path, filename, size = await asyncio.to_thread(data_fetcher.download_book, book)
         limit_mb = config.MAX_TELEGRAM_BYTES // (1024 * 1024)
+        manual_links = _manual_links_line(book)
         if size > config.MAX_TELEGRAM_BYTES:
             await context.bot.send_message(
                 chat_id=chat_id,
                 text=(
                     f"✅ Saved <b>{_esc(filename)}</b> ({_esc(_human_size(size))}) to:\n"
-                    f"<code>{_esc(path)}</code>\n\n"
+                    f"<code>{_esc(path)}</code>"
+                    f"{manual_links}\n\n"
                     f"<i>Not attached in chat because it exceeds Telegram's {limit_mb} MB Bot API limit.</i>"
                 ),
                 parse_mode="HTML",
@@ -972,7 +987,8 @@ async def handle_download_callback(update: Update, context: ContextTypes.DEFAULT
                     chat_id=chat_id,
                     text=(
                         f"✅ Saved <b>{_esc(filename)}</b> ({_esc(_human_size(size))}) to:\n"
-                        f"<code>{_esc(path)}</code>\n\n"
+                        f"<code>{_esc(path)}</code>"
+                        f"{manual_links}\n\n"
                         f"<i>Telegram rejected the attachment ({limit_mb} MB limit), "
                         "but the file is saved on the server.</i>"
                     ),
