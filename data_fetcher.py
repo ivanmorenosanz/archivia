@@ -29,6 +29,10 @@ class DownloadError(Exception):
     pass
 
 
+class CaptchaBlockedError(DownloadError):
+    """Raised when a download mirror is captcha-gated and no token is available."""
+
+
 _local = threading.local()
 
 
@@ -1028,7 +1032,7 @@ def _download_tiny_files(link_url, dest_dir, unique_key, filename):
                 parsed["recaptcha_sitekey"], page_url
             )
         if not token:
-            raise DownloadError(
+            raise CaptchaBlockedError(
                 "This download mirror is captcha-gated. Configure "
                 "CAPTCHA_SOLVER_API_KEY to solve captchas automatically, "
                 "or open the book page."
@@ -1222,7 +1226,7 @@ def download_wp_captcha_book(source, book, dest_dir=None):
             str(recaptcha_el.get("data-sitekey") or ""), detail_url
         )
     if not token:
-        raise DownloadError(
+        raise CaptchaBlockedError(
             f"{domain} download links are behind a captcha. Configure "
             "CAPTCHA_SOLVER_API_KEY to solve captchas automatically, "
             "or open the book page."
@@ -1255,7 +1259,7 @@ def download_wp_captcha_book(source, book, dest_dir=None):
         raise DownloadError(f"{domain} returned an unexpected captcha response.")
     if not payload.get("success"):
         detail = str(payload.get("data") or payload.get("message") or "captcha rejected")
-        raise DownloadError(f"{domain} captcha failed: {detail}")
+        raise CaptchaBlockedError(f"{domain} captcha failed: {detail}")
     links_html = payload.get("html") or payload.get("data") or ""
     links = _wp_captcha_links_from_html(links_html, detail_url)
     if not links:
@@ -2339,7 +2343,8 @@ def download_libgen_book(book, dest_dir=None):
     if not domains_to_try:
         domains_to_try = list(domain_resolver.DEFAULT_LIBGEN_DOMAINS)
 
-    dl_url = None
+    resolved_any = False
+    last_error = None
     for domain in domains_to_try:
         try:
             dl_url = resolve_libgen_download_url(md5, domain)
@@ -2352,13 +2357,137 @@ def download_libgen_book(book, dest_dir=None):
         except Exception as exc:
             logger.warning(f"[libgen] Could not resolve download link on {domain}: {exc}")
             dl_url = None
-        if dl_url:
-            break
+        if not dl_url:
+            continue
+        resolved_any = True
+        book["resolved_download_url"] = dl_url
+        try:
+            return _stream_download(
+                _get_tor_session(), dl_url, target_dir, md5, filename
+            )
+        except DownloadError as exc:
+            # The key resolved on this mirror but the file CDN failed (e.g.
+            # HTTP 502); the next mirror issues its own key and may work.
+            last_error = exc
+            logger.warning(f"[libgen] Download via {domain} failed: {exc}")
+            continue
 
-    if not dl_url:
-        raise DownloadError("No direct download link found for this book.")
-    book["resolved_download_url"] = dl_url
-    return _stream_download(_get_tor_session(), dl_url, target_dir, md5, filename)
+    if resolved_any and last_error is not None:
+        raise DownloadError(
+            f"All LibGen mirrors failed while downloading this book: {last_error}"
+        )
+    raise DownloadError("No direct download link found for this book.")
+
+
+_FALLBACK_STOPWORDS = {
+    "a", "an", "the", "of", "for", "and", "or", "to", "in", "on", "by", "with",
+    "at", "from", "edition", "ed", "vol", "volume", "part", "book",
+}
+
+
+def _fallback_title_tokens(title):
+    text = re.sub(r"\([^)]*\)", " ", str(title or ""))
+    text = re.sub(r"\[[^\]]*\]", " ", text)
+    return [t for t in ranking.tokenize(text) if t not in _FALLBACK_STOPWORDS]
+
+
+def _matches_fallback_title(candidate_title, wanted_tokens):
+    if not wanted_tokens:
+        return False
+    candidate_tokens = set(_fallback_title_tokens(candidate_title))
+    if not candidate_tokens:
+        return False
+    matched = sum(1 for token in wanted_tokens if token in candidate_tokens)
+    if len(wanted_tokens) >= 3:
+        needed = max(2, int(len(wanted_tokens) * 0.8 + 0.999))
+        return matched >= needed
+    return matched >= 1
+
+
+def _clean_fallback_query(title):
+    text = re.sub(r"\([^)]*\)", " ", str(title or ""))
+    text = re.sub(r"\[[^\]]*\]", " ", text)
+    text = re.sub(r"\s+", " ", text).strip(" -:,.")
+    return text or str(title or "").strip()
+
+
+def _find_fallback_book(book):
+    """Find the same book on a directly downloadable source (LibGen/local)."""
+    title = str(book.get("title") or "").strip()
+    if not title:
+        return None
+    wanted_tokens = _fallback_title_tokens(title)
+    if not wanted_tokens:
+        return None
+    search_title = _clean_fallback_query(title)
+    candidates = []
+    try:
+        libgen = libgen_search_books(search_title, None)
+        candidates.extend(libgen.get("results") or [])
+    except Exception as exc:
+        logger.warning(f"[fallback] LibGen lookup failed: {exc}")
+    try:
+        import local_catalog
+        local = local_catalog.search_local_catalog(search_title, None)
+        candidates.extend(local.get("results") or [])
+    except Exception as exc:
+        logger.debug(f"[fallback] local catalog lookup failed: {exc}")
+    keyword = str(book.get("isbn") or "").strip() or extract_isbn(title)
+    if keyword:
+        try:
+            by_isbn = libgen_search_books(keyword, None)
+            candidates.extend(by_isbn.get("results") or [])
+        except Exception as exc:
+            logger.debug(f"[fallback] LibGen ISBN lookup failed: {exc}")
+    matched = [
+        candidate for candidate in candidates
+        if candidate.get("md5")
+        and candidate.get("source") in ("libgen", "annas_local")
+        and _matches_fallback_title(candidate.get("title"), wanted_tokens)
+    ]
+    if not matched:
+        return None
+    matched = ranking.dedupe_books(matched)
+    wanted_ext = str(book.get("extension") or "").split(",")[0].strip().upper()
+    matched.sort(
+        key=lambda candidate: (
+            -int(str(candidate.get("extension") or "").upper() == wanted_ext),
+            -ranking.relevance_score(candidate, title),
+        )
+    )
+    return matched[0]
+
+
+def _download_captcha_source_with_fallback(book, dest_dir, downloader):
+    try:
+        return downloader(book, dest_dir)
+    except CaptchaBlockedError:
+        fallback = _find_fallback_book(book)
+        if fallback is None:
+            raise
+        source = str(book.get("source") or "").strip().lower()
+        fallback_source = "LibGen" if fallback.get("source") == "libgen" else "Anna's Catalog"
+        logger.info(
+            f"[fallback] {source} is captcha-gated; downloading "
+            f"'{fallback.get('title')}' from {fallback_source} instead"
+        )
+        try:
+            result = download_libgen_book(fallback, dest_dir)
+        except DownloadError as exc:
+            raise DownloadError(
+                f"Captcha-gated mirror and the automatic {fallback_source} "
+                f"fallback failed too: {exc}"
+            ) from exc
+        ext = str(fallback.get("extension") or "").strip()
+        note = f"😅 Captcha-gated mirror skipped — downloaded from {fallback_source}"
+        if ext:
+            note += f" ({ext})"
+        note += f": {fallback.get('title')}"
+        book["fallback_note"] = note
+        book["fallback_source"] = fallback.get("source")
+        book["fallback_title"] = fallback.get("title")
+        book["fallback_md5"] = fallback.get("md5")
+        return result
 
 
 def download_book(book: dict, dest_dir: str | None = None):
@@ -2372,11 +2501,19 @@ def download_book(book: dict, dest_dir: str | None = None):
         # files download directly, others surface the Anna's /md5/ link).
         return download_libgen_book(book, target_dir)
     if source == "ebookhunter":
-        return download_ebookhunter_book(book, target_dir)
+        return _download_captcha_source_with_fallback(
+            book, target_dir, download_ebookhunter_book
+        )
     if source == "oceanofpdf":
         return download_oceanofpdf_book(book, target_dir)
     if source in _WORDPRESS_CAPTCHA_SITES:
-        return download_wp_captcha_book(source, book, target_dir)
+        return _download_captcha_source_with_fallback(
+            book,
+            target_dir,
+            lambda candidate, directory: download_wp_captcha_book(
+                source, candidate, directory
+            ),
+        )
     if source == "freemagazines":
         return download_freemagazines_book(book, target_dir)
     if source == "getcomics":

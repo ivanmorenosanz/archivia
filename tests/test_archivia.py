@@ -2435,5 +2435,152 @@ class TestBotExtraSourceFlow(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any(str(c or "").startswith("dl:") for c in callback_data))
 
 
+class TestCaptchaFallback(unittest.TestCase):
+    def test_fallback_title_tokens_strip_parentheticals_and_stopwords(self):
+        tokens = data_fetcher._fallback_title_tokens(
+            "AI Systems Performance Engineering (for Raymond Rhine)"
+        )
+        self.assertEqual(tokens, ["ai", "systems", "performance", "engineering"])
+        self.assertEqual(
+            data_fetcher._clean_fallback_query(
+                "AI Systems Performance Engineering (for Raymond Rhine)"
+            ),
+            "AI Systems Performance Engineering",
+        )
+
+    def test_matches_fallback_title(self):
+        wanted = ["ai", "systems", "performance", "engineering"]
+        self.assertTrue(data_fetcher._matches_fallback_title(
+            "AI Systems Performance Engineering Optimizing Hardware Software "
+            "And Algorithms For Efficient Training And Inference",
+            wanted,
+        ))
+        self.assertFalse(data_fetcher._matches_fallback_title(
+            "Advancing Smarter and More Secure Industrial Applications Using AI",
+            wanted,
+        ))
+
+    def test_find_fallback_book_picks_matching_libgen_result(self):
+        libgen_result = {
+            "results": [
+                {"title": "Unrelated Book About AI", "author": "X", "md5": "1" * 32,
+                 "source": "libgen", "extension": "EPUB"},
+                {"title": "AI Systems Performance Engineering Optimizing Hardware "
+                          "Software And Algorithms For Efficient Training And Inference",
+                 "author": "Chris Fregly", "md5": "6bf375eeb8860102556c79349ffb85cf",
+                 "source": "libgen", "extension": "EPUB"},
+            ],
+            "status": "ok",
+        }
+        with mock.patch.object(data_fetcher, "libgen_search_books", return_value=libgen_result) as libgen, \
+             mock.patch("local_catalog.search_local_catalog", return_value={"results": [], "status": "empty"}):
+            found = data_fetcher._find_fallback_book({
+                "title": "AI Systems Performance Engineering (for Raymond Rhine)",
+                "extension": "PDF",
+            })
+        libgen.assert_called_once_with("AI Systems Performance Engineering", None)
+        self.assertEqual(found["md5"], "6bf375eeb8860102556c79349ffb85cf")
+
+    def test_find_fallback_book_returns_none_when_nothing_matches(self):
+        with mock.patch.object(data_fetcher, "libgen_search_books", return_value={"results": [], "status": "ok"}), \
+             mock.patch("local_catalog.search_local_catalog", return_value={"results": [], "status": "empty"}):
+            self.assertIsNone(data_fetcher._find_fallback_book({"title": "Nonexistent Widget Book"}))
+
+    def test_captcha_fallback_downloads_from_libgen(self):
+        book = {
+            "title": "AI Systems Performance Engineering (for Raymond Rhine)",
+            "extension": "PDF", "source": "ebookhunter", "url": "https://ebook-hunter.org/x/",
+        }
+        fallback_book = {
+            "title": "AI Systems Performance Engineering Optimizing Hardware",
+            "md5": "6bf375eeb8860102556c79349ffb85cf", "source": "libgen",
+            "extension": "EPUB",
+        }
+        downloader = mock.Mock(side_effect=data_fetcher.CaptchaBlockedError("captcha-gated"))
+        with mock.patch.object(data_fetcher, "_find_fallback_book", return_value=fallback_book), \
+             mock.patch.object(data_fetcher, "download_libgen_book", return_value=("/tmp/x.epub", "x.epub", 17)) as libgen_dl:
+            result = data_fetcher._download_captcha_source_with_fallback(book, "/tmp", downloader)
+        self.assertEqual(result, ("/tmp/x.epub", "x.epub", 17))
+        libgen_dl.assert_called_once_with(fallback_book, "/tmp")
+        self.assertEqual(book["fallback_source"], "libgen")
+        self.assertEqual(book["fallback_md5"], "6bf375eeb8860102556c79349ffb85cf")
+        self.assertIn("LibGen", book["fallback_note"])
+        self.assertIn("EPUB", book["fallback_note"])
+
+    def test_captcha_fallback_reraises_when_no_match(self):
+        book = {"title": "Obscure Book", "extension": "PDF", "source": "ebookhunter"}
+        downloader = mock.Mock(side_effect=data_fetcher.CaptchaBlockedError("captcha-gated"))
+        with mock.patch.object(data_fetcher, "_find_fallback_book", return_value=None):
+            with self.assertRaises(data_fetcher.CaptchaBlockedError):
+                data_fetcher._download_captcha_source_with_fallback(book, "/tmp", downloader)
+
+    def test_captcha_fallback_wraps_libgen_failure(self):
+        book = {"title": "Some Book", "extension": "PDF", "source": "scanlibs"}
+        fallback_book = {"title": "Some Book", "md5": "a" * 32, "source": "libgen", "extension": "PDF"}
+        downloader = mock.Mock(side_effect=data_fetcher.CaptchaBlockedError("captcha-gated"))
+        with mock.patch.object(data_fetcher, "_find_fallback_book", return_value=fallback_book), \
+             mock.patch.object(data_fetcher, "download_libgen_book", side_effect=data_fetcher.DownloadError("all dead")):
+            with self.assertRaises(data_fetcher.DownloadError) as ctx:
+                data_fetcher._download_captcha_source_with_fallback(book, "/tmp", downloader)
+        self.assertIn("fallback failed", str(ctx.exception))
+        self.assertIn("all dead", str(ctx.exception))
+
+
+class TestLibgenMirrorRetry(unittest.TestCase):
+    def test_download_retries_next_mirror_after_cdn_failure(self):
+        book = {"title": "Book", "md5": "a" * 32, "extension": "EPUB", "libgen_domain": "libgen.bad"}
+        urls = {
+            "libgen.bad": "https://libgen.bad/get.php?md5=" + "a" * 32 + "&key=BAD",
+            "libgen.good": "https://libgen.good/get.php?md5=" + "a" * 32 + "&key=GOOD",
+        }
+        with mock.patch.object(domain_resolver, "get_libgen_domains", return_value=["libgen.bad", "libgen.good"]), \
+             mock.patch.object(data_fetcher, "resolve_libgen_download_url", side_effect=lambda md5, domain: urls.get(domain)), \
+             mock.patch.object(data_fetcher, "_stream_download", side_effect=[data_fetcher.DownloadError("500"), ("/tmp/b.epub", "b.epub", 9)]) as stream:
+            result = data_fetcher.download_libgen_book(book, "/tmp")
+        self.assertEqual(result, ("/tmp/b.epub", "b.epub", 9))
+        self.assertEqual(stream.call_count, 2)
+        self.assertEqual(stream.call_args.args[1], urls["libgen.good"])
+        self.assertEqual(book["resolved_download_url"], urls["libgen.good"])
+
+    def test_download_raises_after_all_mirrors_fail(self):
+        book = {"title": "Book", "md5": "b" * 32, "extension": "EPUB"}
+        with mock.patch.object(domain_resolver, "get_libgen_domains", return_value=["libgen.a", "libgen.b"]), \
+             mock.patch.object(data_fetcher, "resolve_libgen_download_url", return_value="https://libgen.a/get.php?md5=bb&key=K"), \
+             mock.patch.object(data_fetcher, "_stream_download", side_effect=data_fetcher.DownloadError("502")):
+            with self.assertRaises(data_fetcher.DownloadError) as ctx:
+                data_fetcher.download_libgen_book(book, "/tmp")
+        self.assertIn("All LibGen mirrors failed", str(ctx.exception))
+
+    def test_download_raises_when_no_link_resolves(self):
+        book = {"title": "Book", "md5": "c" * 32, "extension": "EPUB"}
+        with mock.patch.object(domain_resolver, "get_libgen_domains", return_value=["libgen.a"]), \
+             mock.patch.object(data_fetcher, "resolve_libgen_download_url", return_value=None):
+            with self.assertRaises(data_fetcher.DownloadError) as ctx:
+                data_fetcher.download_libgen_book(book, "/tmp")
+        self.assertIn("No direct download link", str(ctx.exception))
+
+
+class TestBotFallbackCaption(unittest.IsolatedAsyncioTestCase):
+    async def test_download_callback_shows_fallback_note(self):
+        book = make_book(1, title="AI Systems Performance Engineering", source="ebookhunter")
+        state = make_state([book])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "ai.epub")
+            with open(path, "wb") as fh:
+                fh.write(b"payload")
+
+            def fake_download(target, dest_dir=None):
+                target["fallback_note"] = "😅 Captcha-gated mirror skipped — downloaded from LibGen (EPUB)"
+                return (path, "ai.epub", 7)
+
+            update = make_callback_update("dl:abc123:0")
+            context = make_context({"searches": OrderedDict([("abc123", state)])})
+            with mock.patch.object(bot.data_fetcher, "download_book", side_effect=fake_download):
+                await bot.handle_callback(update, context)
+            caption = context.bot.send_document.call_args.kwargs.get("caption", "")
+            self.assertIn(path, caption)
+            self.assertIn("Captcha-gated mirror skipped", caption)
+
+
 if __name__ == "__main__":
     unittest.main()

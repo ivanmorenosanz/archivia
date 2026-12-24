@@ -1085,12 +1085,15 @@ async def handle_download_callback(update: Update, context: ContextTypes.DEFAULT
         path, filename, size = await asyncio.to_thread(data_fetcher.download_book, book)
         limit_mb = config.MAX_TELEGRAM_BYTES // (1024 * 1024)
         manual_links = _manual_links_line(book)
+        fallback_note = str(book.get("fallback_note") or "").strip()
+        fallback_html = f"\n\n<i>{_esc(fallback_note)}</i>" if fallback_note else ""
         if size > config.MAX_TELEGRAM_BYTES:
             await context.bot.send_message(
                 chat_id=chat_id,
                 text=(
                     f"✅ Saved <b>{_esc(filename)}</b> ({_esc(_human_size(size))}) to:\n"
                     f"<code>{_esc(path)}</code>"
+                    f"{fallback_html}"
                     f"{manual_links}\n\n"
                     f"<i>Not attached in chat because it exceeds Telegram's {limit_mb} MB Bot API limit.</i>"
                 ),
@@ -1106,7 +1109,7 @@ async def handle_download_callback(update: Update, context: ContextTypes.DEFAULT
                     chat_id=chat_id,
                     document=handle,
                     filename=filename,
-                    caption=f"💾 Saved to <code>{_esc(path)}</code>",
+                    caption=f"💾 Saved to <code>{_esc(path)}</code>{fallback_html}",
                     parse_mode="HTML",
                 )
         except Exception as send_exc:
@@ -1117,6 +1120,7 @@ async def handle_download_callback(update: Update, context: ContextTypes.DEFAULT
                     text=(
                         f"✅ Saved <b>{_esc(filename)}</b> ({_esc(_human_size(size))}) to:\n"
                         f"<code>{_esc(path)}</code>"
+                        f"{fallback_html}"
                         f"{manual_links}\n\n"
                         f"<i>Telegram rejected the attachment ({limit_mb} MB limit), "
                         "but the file is saved on the server.</i>"
