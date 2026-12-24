@@ -13,7 +13,11 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from bs4 import BeautifulSoup
+
+import captcha_solver
 import config
+import doh_proxy
 import domain_resolver
 import profile_store
 import ranking
@@ -992,6 +996,28 @@ class TestBotRendering(unittest.TestCase):
         self.assertTrue(any(b.text == "Page 1/1" for b in all_buttons(markup)))
 
 
+@contextlib.contextmanager
+def patched_extra_sources():
+    """Keep bot search-flow tests offline: stub the megathread sources."""
+    extra_names = [
+        "ebookhunter_search_books",
+        "oceanofpdf_search_books",
+        "scanlibs_search_books",
+        "coderprog_search_books",
+        "freemagazines_search_books",
+        "getcomics_search_books",
+    ]
+    with contextlib.ExitStack() as stack:
+        for name in extra_names:
+            stack.enter_context(
+                mock.patch.object(
+                    bot.data_fetcher, name,
+                    return_value={"results": [], "status": "ok"},
+                )
+            )
+        yield
+
+
 def make_context(user_data=None):
     context = mock.MagicMock()
     context.user_data = {} if user_data is None else user_data
@@ -1181,6 +1207,7 @@ class TestBotMessageFlow(unittest.IsolatedAsyncioTestCase):
         context = make_context({"pending_query": "Dune"})
         with mock.patch.object(bot.profile_store, "set_format") as set_format, \
              mock.patch.object(bot.profile_store, "get_profile", return_value={"format": "ALL", "sort_by": "relevance"}), \
+             patched_extra_sources(), \
              mock.patch.object(bot.data_fetcher, "libgen_search_books", return_value={"results": [book], "domain": "libgen.li", "status": "ok"}), \
              mock.patch.object(bot.data_fetcher, "annas_search_books", return_value={"results": [], "domain": "annas-archive.pk", "status": "protected", "search_url": "https://annas-archive.pk/search?q=Dune"}), \
              mock.patch.object(bot.data_fetcher, "gutendex_search_books", return_value={"results": [], "status": "ok"}), \
@@ -1201,6 +1228,7 @@ class TestBotMessageFlow(unittest.IsolatedAsyncioTestCase):
         context = make_context()
         book = make_book(1, title="Dune")
         with mock.patch.object(bot.profile_store, "get_profile", return_value={"format": "ALL", "sort_by": "relevance"}), \
+             patched_extra_sources(), \
              mock.patch.object(bot.data_fetcher, "libgen_search_books", return_value={"results": [book], "domain": "libgen.li", "status": "ok"}), \
              mock.patch.object(bot.data_fetcher, "annas_search_books", return_value={"results": [], "domain": "annas-archive.pk", "status": "protected", "search_url": "https://annas-archive.pk/search?q=Dune"}), \
              mock.patch.object(bot.data_fetcher, "gutendex_search_books", return_value={"results": [], "status": "ok"}), \
@@ -1227,6 +1255,7 @@ class TestBotMessageFlow(unittest.IsolatedAsyncioTestCase):
             "source": "forcoder", "downloadable": False,
         }
         with mock.patch.object(bot.profile_store, "get_profile", return_value={"format": "ALL", "sort_by": "relevance"}), \
+             patched_extra_sources(), \
              mock.patch.object(bot.data_fetcher, "libgen_search_books", return_value={"results": [], "status": "ok"}), \
              mock.patch.object(bot.data_fetcher, "annas_search_books", return_value={"results": [], "status": "ok", "search_url": "https://annas-archive.pk/search?q=x"}), \
              mock.patch.object(bot.data_fetcher, "gutendex_search_books", return_value={"results": [], "status": "ok"}), \
@@ -1746,6 +1775,7 @@ class TestBotLocalCatalogSearchFlow(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(bot.profile_store, "get_profile", return_value={"format": "ALL", "sort_by": "relevance"}), \
              mock.patch.object(bot.profile_store, "get_format", return_value="ALL"), \
              mock.patch.object(bot.profile_store, "get_sort", return_value="relevance"), \
+             patched_extra_sources(), \
              mock.patch.object(bot.data_fetcher, "libgen_search_books", return_value={"results": [libgen_book], "domain": "libgen.li", "status": "ok"}), \
              mock.patch.object(bot.data_fetcher, "annas_search_books", return_value={"results": [], "domain": "annas-archive.pk", "status": "protected", "search_url": "https://annas-archive.pk/search?q=Dune"}), \
              mock.patch.object(bot.data_fetcher, "gutendex_search_books", return_value={"results": [], "status": "ok"}), \
@@ -1765,6 +1795,644 @@ class TestBotLocalCatalogSearchFlow(unittest.IsolatedAsyncioTestCase):
                 for b in primary)
         )
         self.assertEqual(state.get("local_catalog_status"), "ok")
+
+
+class TestDohProxy(unittest.TestCase):
+    def setUp(self):
+        doh_proxy.clear_cache()
+
+    def tearDown(self):
+        doh_proxy.close()
+
+    def test_resolve_host_prefers_doh(self):
+        payload = {"Answer": [
+            {"type": 5, "data": "alias.example"},
+            {"type": 1, "data": "104.26.13.50"},
+        ]}
+
+        class _Resp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return json.dumps(payload).encode()
+
+        with mock.patch.object(doh_proxy.urllib.request, "urlopen", return_value=_Resp()):
+            self.assertEqual(doh_proxy.resolve_host("oceanofpdf.com"), "104.26.13.50")
+
+    def test_resolve_host_caches_and_falls_back(self):
+        calls = {"doh": 0, "sys": 0}
+
+        def fake_doh(host, resolver_url=None, timeout=5):
+            calls["doh"] += 1
+            return "1.2.3.4" if host == "cached.example" else None
+
+        def fake_sys(host):
+            calls["sys"] += 1
+            return "9.9.9.9"
+
+        with mock.patch.object(doh_proxy, "_doh_lookup", side_effect=fake_doh), \
+             mock.patch.object(doh_proxy, "_system_lookup", side_effect=fake_sys):
+            self.assertEqual(doh_proxy.resolve_host("cached.example"), "1.2.3.4")
+            self.assertEqual(doh_proxy.resolve_host("cached.example"), "1.2.3.4")
+            self.assertEqual(doh_proxy.resolve_host("fallback.example"), "9.9.9.9")
+        self.assertEqual(calls["doh"], 2)
+        self.assertEqual(calls["sys"], 1)
+
+    def test_ip_literal_does_not_resolve(self):
+        with mock.patch.object(doh_proxy, "_doh_lookup") as doh:
+            self.assertEqual(doh_proxy.resolve_host("127.0.0.1"), "127.0.0.1")
+        doh.assert_not_called()
+
+    def test_disabled_proxy_returns_none(self):
+        with mock.patch.object(doh_proxy.config, "DOH_ENABLED", False):
+            self.assertIsNone(doh_proxy.ensure_proxy())
+            self.assertEqual(doh_proxy.proxies(), {})
+
+    def test_proxy_starts_on_localhost(self):
+        url = doh_proxy.ensure_proxy()
+        self.assertTrue(url.startswith("http://127.0.0.1:"))
+        self.assertEqual(doh_proxy.proxies(), {"http": url, "https": url})
+        self.assertEqual(doh_proxy.ensure_proxy(), url)
+
+
+class TestCaptchaSolver(unittest.TestCase):
+    def test_not_configured_returns_none(self):
+        with mock.patch.object(captcha_solver.config, "CAPTCHA_SOLVER_API_KEY", ""):
+            self.assertFalse(captcha_solver.is_configured())
+            self.assertIsNone(captcha_solver.solve_hcaptcha("sk", "https://x"))
+            self.assertIn("not configured", captcha_solver.describe_status())
+
+    def test_hcaptcha_submits_and_polls(self):
+        posts = []
+
+        def fake_post(url, data, timeout):
+            posts.append(data)
+            return {"status": 1, "request": "req-1"}
+
+        with mock.patch.object(captcha_solver.config, "CAPTCHA_SOLVER_API_KEY", "key123"), \
+             mock.patch.object(captcha_solver, "_http_post", side_effect=fake_post), \
+             mock.patch.object(captcha_solver, "_http_get_json", return_value={"status": 1, "request": "TOKEN123"}), \
+             mock.patch.object(captcha_solver, "_INITIAL_WAIT", 0), \
+             mock.patch.object(captcha_solver, "_POLL_INTERVAL", 0):
+            token = captcha_solver.solve_hcaptcha("sitekey-1", "https://scanlibs.com/x")
+        self.assertEqual(token, "TOKEN123")
+        self.assertEqual(posts[0]["method"], "hcaptcha")
+        self.assertEqual(posts[0]["sitekey"], "sitekey-1")
+        self.assertEqual(posts[0]["pageurl"], "https://scanlibs.com/x")
+        self.assertEqual(posts[0]["key"], "key123")
+
+    def test_solver_rejection_returns_none(self):
+        with mock.patch.object(captcha_solver.config, "CAPTCHA_SOLVER_API_KEY", "key123"), \
+             mock.patch.object(captcha_solver, "_http_post", return_value={"status": 0, "request": "ERROR_KEY"}):
+            self.assertIsNone(captcha_solver.solve_hcaptcha("sk", "https://x"))
+
+    def test_poll_timeout_returns_none(self):
+        with mock.patch.object(captcha_solver.config, "CAPTCHA_SOLVER_API_KEY", "key123"), \
+             mock.patch.object(captcha_solver, "_http_post", return_value={"status": 1, "request": "req-1"}), \
+             mock.patch.object(captcha_solver, "_http_get_json", return_value={"status": 0, "request": "CAPCHA_NOT_READY"}), \
+             mock.patch.object(captcha_solver, "_INITIAL_WAIT", 0), \
+             mock.patch.object(captcha_solver, "_POLL_INTERVAL", 0), \
+             mock.patch.object(captcha_solver.time, "time", side_effect=[0, 1000]):
+            self.assertIsNone(captcha_solver.solve_hcaptcha("sk", "https://x", timeout=5))
+
+
+class _TinyFilesSession:
+    def __init__(self, page_html, post_status=302, post_location="https://s1.tiny-files.com/d/abc/book.epub", post_body=""):
+        self.headers = {}
+        self.page_html = page_html
+        self.post_status = post_status
+        self.post_location = post_location
+        self.post_body = post_body
+        self.posts = []
+
+    def get(self, url, timeout=None, **kwargs):
+        resp = mock.MagicMock()
+        resp.status_code = 200
+        resp.text = self.page_html
+        resp.url = url
+        return resp
+
+    def post(self, url, data=None, headers=None, timeout=None, allow_redirects=True, **kwargs):
+        self.posts.append({"url": url, "data": data, "headers": headers})
+        resp = mock.MagicMock()
+        resp.status_code = self.post_status
+        resp.headers = {"location": self.post_location} if self.post_location else {}
+        resp.text = self.post_body
+        return resp
+
+
+class TestEbookHunterSource(unittest.TestCase):
+    CARD_HTML = (
+        '<article class="index_box">'
+        '<div class="index_box_title list_title">'
+        '<a href="/deep-learning_abc123/">Deep Learning by Jane Doe</a></div>'
+        '<div class="index_box_info list_title">'
+        'epub | eng | 2025-03-18 | Author: Jane Doe\nSome description</div>'
+        '</article>'
+    )
+
+    def test_parse_results(self):
+        soup = BeautifulSoup(self.CARD_HTML, "html.parser")
+        results = data_fetcher.parse_ebookhunter_results(
+            soup, "https://ebook-hunter.org/search/?keyword=x"
+        )
+        self.assertEqual(len(results), 1)
+        book = results[0]
+        self.assertEqual(book["title"], "Deep Learning")
+        self.assertEqual(book["author"], "Jane Doe")
+        self.assertEqual(book["year"], "2025")
+        self.assertEqual(book["extension"], "EPUB")
+        self.assertEqual(book["source"], "ebookhunter")
+        self.assertTrue(book["downloadable"])
+        self.assertEqual(book["url"], "https://ebook-hunter.org/deep-learning_abc123/")
+
+    def test_search_and_format_filter(self):
+        session = FakeSession(lambda url, params, timeout: FakeResp(200, text=self.CARD_HTML))
+        with mock.patch.object(data_fetcher, "_get_direct_session", return_value=session):
+            result = data_fetcher.ebookhunter_search_books("deep learning", "PDF")
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["results"], [])
+        self.assertEqual(result["domain"], "ebook-hunter.org")
+
+    def test_search_protected(self):
+        session = FakeSession(
+            lambda url, params, timeout: FakeResp(403, text="Just a moment...")
+        )
+        with mock.patch.object(data_fetcher, "_get_direct_session", return_value=session):
+            result = data_fetcher.ebookhunter_search_books("x", None)
+        self.assertEqual(result["status"], "protected")
+
+    def test_tiny_files_form_parse(self):
+        html = (
+            '<form method="POST" action="">'
+            '<input type="hidden" name="csrfmiddlewaretoken" value="csrf1">'
+            '<input type="hidden" name="op" value="download2">'
+            '<input type="hidden" name="id" value="abc">'
+            '<input type="hidden" name="rand" value="rand1">'
+            '<input type="submit" id="btn_download" value="Download File">'
+            '</form><div class="h-captcha" data-sitekey="sitekey-9"></div>'
+        )
+        parsed = data_fetcher._parse_tiny_files_form(html, "https://tiny-files.com/abc/1/book.epub/")
+        self.assertEqual(parsed["action"], "https://tiny-files.com/abc/1/book.epub/")
+        self.assertEqual(parsed["data"]["csrfmiddlewaretoken"], "csrf1")
+        self.assertEqual(parsed["data"]["rand"], "rand1")
+        self.assertEqual(parsed["hcaptcha_sitekey"], "sitekey-9")
+
+    def test_tiny_files_download_uses_solver_token(self):
+        page = (
+            '<form method="POST" action="">'
+            '<input type="hidden" name="op" value="download2">'
+            '<input type="hidden" name="id" value="abc">'
+            '<input type="hidden" name="rand" value="rand1">'
+            '<input name="csrfmiddlewaretoken" type="hidden" value="csrf1">'
+            '</form><div class="h-captcha" data-sitekey="sitekey-9"></div>'
+        )
+        fake_session = _TinyFilesSession(page)
+        with mock.patch.object(data_fetcher.requests, "Session", return_value=fake_session), \
+             mock.patch.object(captcha_solver, "solve_hcaptcha", return_value="HPTOKEN") as solver, \
+             mock.patch.object(data_fetcher, "_stream_download", return_value=("/tmp/f.epub", "f.epub", 10)) as stream:
+            result = data_fetcher._download_tiny_files(
+                "https://tiny-files.com/abc/1/book.epub/", "/tmp", "key1", "book.epub"
+            )
+        self.assertEqual(result, ("/tmp/f.epub", "f.epub", 10))
+        solver.assert_called_once()
+        self.assertEqual(fake_session.posts[0]["data"]["h-captcha-response"], "HPTOKEN")
+        self.assertEqual(fake_session.posts[0]["data"]["rand"], "rand1")
+        stream.assert_called_once()
+        self.assertEqual(stream.call_args.args[1], "https://s1.tiny-files.com/d/abc/book.epub")
+
+    def test_tiny_files_without_solver_raises(self):
+        page = (
+            '<form method="POST" action="">'
+            '<input type="hidden" name="op" value="download2">'
+            '<input type="hidden" name="rand" value="rand1">'
+            '</form><div class="h-captcha" data-sitekey="sitekey-9"></div>'
+        )
+        fake_session = _TinyFilesSession(page)
+        with mock.patch.object(data_fetcher.requests, "Session", return_value=fake_session), \
+             mock.patch.object(captcha_solver, "solve_hcaptcha", return_value=None):
+            with self.assertRaises(data_fetcher.DownloadError):
+                data_fetcher._download_tiny_files(
+                    "https://tiny-files.com/abc/1/book.epub/", "/tmp", "key1", "book.epub"
+                )
+
+
+class TestOceanofpdfSource(unittest.TestCase):
+    SEARCH_HTML = (
+        '<article class="post">'
+        '<header class="entry-header">'
+        '<a class="entry-image-link" href="https://oceanofpdf.com/authors/jane-doe/pdf-python-download/"></a>'
+        '<h2 class="entry-title"><a class="entry-title-link" '
+        'href="https://oceanofpdf.com/authors/jane-doe/pdf-python-download/">Python</a></h2>'
+        '<p class="entry-meta"><time class="entry-time">July 5, 2024</time></p>'
+        '</header>'
+        '<div class="postmetainfo"><strong>Author: </strong>Jane Doe<br/>'
+        '<strong>Language: </strong>English<br/><strong>Genre: </strong>Tech</div>'
+        '</article>'
+    )
+
+    def test_parse_search_results(self):
+        soup = BeautifulSoup(self.SEARCH_HTML, "html.parser")
+        results = data_fetcher.parse_oceanofpdf_results(soup)
+        self.assertEqual(len(results), 1)
+        book = results[0]
+        self.assertEqual(book["title"], "Python")
+        self.assertEqual(book["author"], "Jane Doe")
+        self.assertEqual(book["year"], "2024")
+        self.assertEqual(book["extension"], "PDF")
+        self.assertEqual(book["source"], "oceanofpdf")
+        self.assertTrue(book["downloadable"])
+
+    def test_extract_download_url(self):
+        html = 'var DOWNLOAD_URL = "https:\\/\\/fs4.oceanofpdf.com\\/OceanofPDF.com\\/Book.pdf?md5=abc\\u0026expires=99";'
+        self.assertEqual(
+            data_fetcher._extract_oceanofpdf_download_url(html),
+            "https://fs4.oceanofpdf.com/OceanofPDF.com/Book.pdf?md5=abc&expires=99",
+        )
+
+    def test_parse_download_forms(self):
+        html = (
+            '<form action="https://oceanofpdf.com/Fetching_Resource.php" method="post">'
+            '<input name="id" type="hidden" value="srv3">'
+            '<input name="filename" type="hidden" value="Python_Book.pdf">'
+            '</form>'
+        )
+        forms = data_fetcher._parse_oceanofpdf_forms(
+            html, "https://oceanofpdf.com/authors/x/pdf-python-download/"
+        )
+        self.assertEqual(len(forms), 1)
+        self.assertEqual(forms[0]["data"], {"id": "srv3", "filename": "Python_Book.pdf"})
+
+    def test_search_protected(self):
+        with mock.patch.object(doh_proxy, "proxy_url", return_value=None), \
+             mock.patch.object(data_fetcher, "_flare_fetch_html", side_effect=data_fetcher.FlareBlocked("challenge")):
+            result = data_fetcher.oceanofpdf_search_books("python", None)
+        self.assertEqual(result["status"], "protected")
+        self.assertEqual(result["results"], [])
+
+    def test_download_flow(self):
+        detail_html = (
+            '<form action="https://oceanofpdf.com/Fetching_Resource.php" method="post">'
+            '<input name="id" type="hidden" value="srv3">'
+            '<input name="filename" type="hidden" value="Python_Book.pdf">'
+            '</form>'
+        )
+        landing_html = 'var DOWNLOAD_URL = "https://fs4.oceanofpdf.com/OceanofPDF.com/Python_Book.pdf?md5=abc\\u0026expires=9";'
+        captured = {}
+
+        def fake_flare_get(url, session, proxy_url=None, post_data=None):
+            captured["post_url"] = url
+            captured["post_data"] = post_data
+            captured["session"] = session
+            return {"response": landing_html}
+
+        with mock.patch.object(doh_proxy, "proxy_url", return_value="http://127.0.0.1:9999"), \
+             mock.patch.object(data_fetcher, "_flare_fetch_html", return_value=detail_html), \
+             mock.patch.object(data_fetcher, "_flare_get_solution", side_effect=fake_flare_get), \
+             mock.patch.object(data_fetcher, "_stream_download", return_value=("/tmp/Python Book.pdf", "Python Book.pdf", 123)) as stream:
+            result = data_fetcher.download_oceanofpdf_book(
+                {"title": "Python Book", "url": "https://oceanofpdf.com/authors/x/pdf-python-download/", "extension": "PDF"},
+                "/tmp",
+            )
+        self.assertEqual(result[0], "/tmp/Python Book.pdf")
+        self.assertIn("id=srv3", captured["post_data"])
+        self.assertIn("filename=Python_Book.pdf", captured["post_data"])
+        self.assertEqual(captured["session"], data_fetcher._OCEANOFPDF_SESSION)
+        stream.assert_called_once()
+        self.assertEqual(
+            stream.call_args.args[1],
+            "https://fs4.oceanofpdf.com/OceanofPDF.com/Python_Book.pdf?md5=abc&expires=9",
+        )
+
+
+class TestFreemagazinesSource(unittest.TestCase):
+    CARD_HTML = (
+        '<article class="post"><div class="inside-article">'
+        '<header class="entry-header"><h2 class="entry-title">'
+        '<a href="https://freemagazines.top/python-book-2026">The Python Book 2026</a>'
+        '</h2></header></div></article>'
+    )
+
+    def test_parse_results(self):
+        soup = BeautifulSoup(self.CARD_HTML, "html.parser")
+        results = data_fetcher.parse_freemagazines_results(soup)
+        self.assertEqual(len(results), 1)
+        book = results[0]
+        self.assertEqual(book["title"], "The Python Book 2026")
+        self.assertEqual(book["year"], "2026")
+        self.assertEqual(book["extension"], "PDF")
+        self.assertEqual(book["source"], "freemagazines")
+        self.assertTrue(book["downloadable"])
+
+    def test_format_filter_excludes_non_pdf(self):
+        soup = BeautifulSoup(self.CARD_HTML, "html.parser")
+        self.assertEqual(data_fetcher.parse_freemagazines_results(soup, preferred_format="EPUB"), [])
+
+    def test_easyupload_download_flow(self):
+        preview_html = '<html><head><meta name="csrf-token" content="csrf-1"></head></html>'
+
+        class _Session:
+            def __init__(self):
+                self.headers = {}
+                self.posts = []
+
+            def get(self, url, timeout=None, **kwargs):
+                resp = mock.MagicMock()
+                resp.status_code = 200
+                resp.text = preview_html
+                return resp
+
+            def post(self, url, data=None, headers=None, timeout=None, **kwargs):
+                self.posts.append(url)
+                resp = mock.MagicMock()
+                resp.json.return_value = {
+                    "type": "success",
+                    "download_link": "https://easyupload.us/download/abc123/tok/Book.pdf",
+                }
+                return resp
+
+        session = _Session()
+        with mock.patch.object(data_fetcher, "_stream_download", return_value=("/tmp/Book.pdf", "Book.pdf", 10)) as stream:
+            result = data_fetcher._resolve_easyupload_download(
+                "https://easyupload.us/abc123/preview", session, "/tmp", "k", "Book.pdf"
+            )
+        self.assertEqual(result[0], "/tmp/Book.pdf")
+        self.assertEqual(
+            session.posts[0],
+            "https://easyupload.us/abc123/download/create",
+        )
+        stream.assert_called_once()
+        self.assertEqual(
+            stream.call_args.args[1],
+            "https://easyupload.us/download/abc123/tok/Book.pdf",
+        )
+
+
+class TestGetcomicsSource(unittest.TestCase):
+    SEARCH_HTML = (
+        '<div class="post-list-posts"><article id="post-1" class="post type-post">'
+        '<div class="post-header-image"><a href="https://getcomics.org/dc/batman-faces-tpb-1995/"></a></div>'
+        '<div class="post-info"><h1 class="post-title">'
+        '<a href="https://getcomics.org/dc/batman-faces-tpb-1995/">Batman – Faces (TPB) (1995)</a>'
+        '</h1><p class="post-excerpt"><strong>Year : </strong>1995 | <strong>Size :</strong> 91 MB</p>'
+        '</div></article></div>'
+    )
+
+    def test_parse_results(self):
+        soup = BeautifulSoup(self.SEARCH_HTML, "html.parser")
+        results = data_fetcher.parse_getcomics_results(soup)
+        self.assertEqual(len(results), 1)
+        book = results[0]
+        self.assertEqual(book["title"], "Batman – Faces (TPB) (1995)")
+        self.assertEqual(book["year"], "1995")
+        self.assertEqual(book["size"], "91 MB")
+        self.assertEqual(book["size_bytes"], 91 * 1024 * 1024)
+        self.assertEqual(book["source"], "getcomics")
+        self.assertTrue(book["downloadable"])
+
+    def test_download_follows_dls_redirect(self):
+        detail_html = '<a href="https://getcomics.org/dls/abc123">DOWNLOAD NOW</a>'
+
+        class _Session:
+            def __init__(self):
+                self.headers = {}
+
+            def get(self, url, headers=None, timeout=None, allow_redirects=True, **kwargs):
+                resp = mock.MagicMock()
+                if "/dls/" in url:
+                    resp.status_code = 302
+                    resp.headers = {"location": "https://fs3.comicfiles.ru/2026/Batman Faces.cbz"}
+                    resp.text = ""
+                else:
+                    resp.status_code = 200
+                    resp.headers = {}
+                    resp.text = detail_html
+                return resp
+
+        fake = _Session()
+        with mock.patch.object(data_fetcher.requests, "Session", return_value=fake), \
+             mock.patch.object(data_fetcher, "_stream_download", return_value=("/tmp/x.cbz", "x.cbz", 10)) as stream:
+            result = data_fetcher.download_getcomics_book(
+                {"title": "Batman Faces", "url": "https://getcomics.org/dc/batman-faces-tpb-1995/"},
+                "/tmp",
+            )
+        self.assertEqual(result[0], "/tmp/x.cbz")
+        stream.assert_called_once()
+        self.assertEqual(stream.call_args.args[1], "https://fs3.comicfiles.ru/2026/Batman Faces.cbz")
+        self.assertTrue(stream.call_args.args[4].endswith(".cbz"))
+
+
+class TestWordpressCaptchaSources(unittest.TestCase):
+    CARD_HTML = (
+        '<article class="latestPost excerpt">'
+        '<header><h2 class="title front-view-title">'
+        '<a href="https://scanlibs.com/picking-pico/">Picking the Pico</a></h2>'
+        '<div class="post-info"><span class="thetime date updated">December 24, 2026</span></div>'
+        '</header>'
+        '<div class="front-view-content full-post"><p>English | 2026 | ISBN: 9781806380039 | '
+        '334 Pages | PDF, EPUB | 363 MB</p></div></article>'
+    )
+
+    def test_scanlibs_search(self):
+        with mock.patch.object(data_fetcher, "_flare_fetch_html", return_value=self.CARD_HTML):
+            result = data_fetcher.scanlibs_search_books("pico", "ALL")
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(len(result["results"]), 1)
+        book = result["results"][0]
+        self.assertEqual(book["source"], "scanlibs")
+        self.assertTrue(book["downloadable"])
+        self.assertEqual(result["domain"], "scanlibs.com")
+
+    def test_coderprog_search_protected(self):
+        with mock.patch.object(
+            data_fetcher, "_flare_fetch_html",
+            side_effect=data_fetcher.FlareBlocked("challenge"),
+        ):
+            result = data_fetcher.coderprog_search_books("pico", None)
+        self.assertEqual(result["status"], "protected")
+        self.assertEqual(result["domain"], "coderprog.com")
+
+    def test_wp_download_solves_hcaptcha(self):
+        page_html = (
+            '<input type="hidden" name="csrf_token" value="CSRF1">'
+            '<input type="hidden" name="token_timestamp" value="12345">'
+            "<script>const postId = '77674';</script>"
+            '<div class="h-captcha download-links-recaptcha-widget-box" data-sitekey="sitekey-x"></div>'
+        )
+
+        class _Session:
+            def __init__(self):
+                self.headers = {}
+                self.posts = []
+
+            def get(self, url, timeout=None, **kwargs):
+                resp = mock.MagicMock()
+                resp.status_code = 200
+                resp.text = page_html
+                return resp
+
+            def post(self, url, data=None, headers=None, timeout=None, **kwargs):
+                self.posts.append({"url": url, "data": data, "headers": headers})
+                resp = mock.MagicMock()
+                resp.json.return_value = {
+                    "success": True,
+                    "html": '<a href="https://scanlibs.com/dl/book.epub">EPUB</a>',
+                }
+                return resp
+
+        fake = _Session()
+        with mock.patch.object(data_fetcher, "_flare_get_solution", return_value={"response": page_html}), \
+             mock.patch.object(data_fetcher, "_session_from_solution", return_value=fake), \
+             mock.patch.object(captcha_solver, "solve_hcaptcha", return_value="HPTOKEN") as solver, \
+             mock.patch.object(data_fetcher, "_stream_download", return_value=("/tmp/x.epub", "x.epub", 10)) as stream:
+            result = data_fetcher.download_wp_captcha_book(
+                "scanlibs",
+                {"title": "Picking Pico", "extension": "EPUB", "url": "https://scanlibs.com/picking-pico/"},
+                "/tmp",
+            )
+        self.assertEqual(result[0], "/tmp/x.epub")
+        solver.assert_called_once_with("sitekey-x", "https://scanlibs.com/picking-pico/")
+        self.assertEqual(fake.posts[0]["url"], "https://scanlibs.com/wp-admin/admin-ajax.php")
+        self.assertEqual(fake.posts[0]["data"]["token"], "HPTOKEN")
+        self.assertEqual(fake.posts[0]["data"]["csrf_token"], "CSRF1")
+        self.assertEqual(fake.posts[0]["data"]["post_id"], "77674")
+        self.assertEqual(stream.call_args.args[1], "https://scanlibs.com/dl/book.epub")
+
+    def test_wp_download_without_solver_raises(self):
+        page_html = (
+            '<input type="hidden" name="csrf_token" value="CSRF1">'
+            '<input type="hidden" name="token_timestamp" value="12345">'
+            "<script>const postId = '77674';</script>"
+            '<div class="h-captcha" data-sitekey="sitekey-x"></div>'
+        )
+
+        class _Session:
+            def __init__(self):
+                self.headers = {}
+
+            def get(self, url, timeout=None, **kwargs):
+                resp = mock.MagicMock()
+                resp.status_code = 200
+                resp.text = page_html
+                return resp
+
+        with mock.patch.object(data_fetcher, "_flare_get_solution", return_value={"response": page_html}), \
+             mock.patch.object(data_fetcher, "_session_from_solution", return_value=_Session()), \
+             mock.patch.object(captcha_solver, "solve_hcaptcha", return_value=None):
+            with self.assertRaises(data_fetcher.DownloadError) as ctx:
+                data_fetcher.download_wp_captcha_book(
+                    "coderprog",
+                    {"title": "Pico", "extension": "EPUB", "url": "https://coderprog.com/pico/"},
+                    "/tmp",
+                )
+        self.assertIn("CAPTCHA_SOLVER_API_KEY", str(ctx.exception))
+
+
+class TestDownloadBookDispatch(unittest.TestCase):
+    def test_dispatches_new_sources(self):
+        simple = [
+            ("ebookhunter", "download_ebookhunter_book"),
+            ("oceanofpdf", "download_oceanofpdf_book"),
+            ("freemagazines", "download_freemagazines_book"),
+            ("getcomics", "download_getcomics_book"),
+        ]
+        for source, func_name in simple:
+            book = {"title": "X", "source": source}
+            with mock.patch.object(
+                data_fetcher, func_name, return_value=("p", "f", 1)
+            ) as patched:
+                self.assertEqual(data_fetcher.download_book(book, "/tmp"), ("p", "f", 1))
+                patched.assert_called_once_with(book, "/tmp")
+        for source in ("scanlibs", "coderprog"):
+            book = {"title": "X", "source": source}
+            with mock.patch.object(
+                data_fetcher, "download_wp_captcha_book", return_value=("p", "f", 1)
+            ) as patched:
+                self.assertEqual(data_fetcher.download_book(book, "/tmp"), ("p", "f", 1))
+                patched.assert_called_once_with(source, book, "/tmp")
+
+
+class TestExtraSourceRendering(unittest.TestCase):
+    def test_source_labels(self):
+        for source, needle in (
+            ("ebookhunter", "ebook-hunter"),
+            ("oceanofpdf", "OceanofPDF"),
+            ("scanlibs", "scanlibs"),
+            ("coderprog", "coderprog"),
+            ("freemagazines", "Free Magazines"),
+            ("getcomics", "GetComics"),
+        ):
+            self.assertIn(needle, bot._source_label({"source": source}))
+
+    def test_state_note_extra_statuses(self):
+        text = bot._state_note({
+            "extra_source_status": {
+                "oceanofpdf": "protected",
+                "getcomics": "unavailable",
+                "ebookhunter": "ok",
+            }
+        }, [])
+        self.assertIn("OceanofPDF protected by Cloudflare", text)
+        self.assertIn("GetComics unreachable", text)
+        self.assertNotIn("ebook-hunter", text)
+
+    def test_status_text_lists_captcha_and_doh(self):
+        with mock.patch.object(captcha_solver.config, "CAPTCHA_SOLVER_API_KEY", ""):
+            text = bot._build_status_text(
+                {"annas": [], "libgen": [], "updated_at": 0.0},
+                True,
+                catalog_stats={"exists": False, "books": 0, "size_bytes": 0},
+            )
+        self.assertIn("Captcha solver", text)
+        self.assertIn("DoH proxy", text)
+
+
+class TestBotExtraSourceFlow(unittest.IsolatedAsyncioTestCase):
+    async def test_search_merges_downloadable_getcomics_result(self):
+        sent = mock.MagicMock()
+        sent.edit_text = mock.AsyncMock()
+        update = mock.MagicMock()
+        update.effective_user.id = 42
+        update.effective_chat.id = 42
+        update.message.text = "Batman"
+        update.message.reply_text = mock.AsyncMock(return_value=sent)
+        context = make_context()
+        comic = {
+            "title": "Batman – Faces", "author": "", "year": "1995",
+            "extension": "", "size": "91 MB", "size_bytes": 91 * 1024 * 1024,
+            "md5": "", "url": "https://getcomics.org/dc/batman-faces-tpb-1995/",
+            "download_url": "", "source": "getcomics", "downloadable": True,
+        }
+        with mock.patch.object(bot.profile_store, "get_profile", return_value={"format": "ALL", "sort_by": "relevance"}), \
+             mock.patch.object(bot.data_fetcher, "libgen_search_books", return_value={"results": [], "status": "ok"}), \
+             mock.patch.object(bot.data_fetcher, "annas_search_books", return_value={"results": [], "status": "ok", "search_url": "https://annas-archive.pk/search?q=Batman"}), \
+             mock.patch.object(bot.data_fetcher, "gutendex_search_books", return_value={"results": [], "status": "ok"}), \
+             mock.patch.object(bot.data_fetcher, "openlibrary_search_books", return_value={"results": [], "status": "ok"}), \
+             mock.patch.object(bot.local_catalog, "search_local_catalog", return_value={"results": [], "status": "ok"}), \
+             mock.patch.object(bot.data_fetcher, "forcoder_search_books", return_value={"results": [], "status": "ok", "search_url": "https://forcoder.net/?s=Batman"}), \
+             mock.patch.object(bot.data_fetcher, "ebookhunter_search_books", return_value={"results": [], "status": "ok"}), \
+             mock.patch.object(bot.data_fetcher, "oceanofpdf_search_books", return_value={"results": [], "status": "protected"}), \
+             mock.patch.object(bot.data_fetcher, "scanlibs_search_books", return_value={"results": [], "status": "ok"}), \
+             mock.patch.object(bot.data_fetcher, "coderprog_search_books", return_value={"results": [], "status": "ok"}), \
+             mock.patch.object(bot.data_fetcher, "freemagazines_search_books", return_value={"results": [], "status": "ok"}), \
+             mock.patch.object(bot.data_fetcher, "getcomics_search_books", return_value={"results": [comic], "status": "ok"}):
+            await bot.handle_message(update, context)
+        state = next(iter(context.user_data["searches"].values()))
+        self.assertEqual(state["primary_results"][0]["source"], "getcomics")
+        self.assertEqual(state["extra_source_status"]["oceanofpdf"], "protected")
+        edited_text = sent.edit_text.call_args.args[0]
+        self.assertIn("GetComics", edited_text)
+        edited_kwargs = sent.edit_text.call_args.kwargs
+        callback_data = [
+            b.callback_data
+            for row in edited_kwargs["reply_markup"].inline_keyboard
+            for b in row
+        ]
+        self.assertTrue(any(str(c or "").startswith("dl:") for c in callback_data))
 
 
 if __name__ == "__main__":

@@ -1,3 +1,4 @@
+import hashlib
 import logging
 import os
 import re
@@ -8,7 +9,9 @@ import urllib.parse
 import requests
 from bs4 import BeautifulSoup
 
+import captcha_solver
 import config
+import doh_proxy
 import domain_resolver
 import ranking
 
@@ -673,6 +676,1117 @@ def forcoder_search_books(query: str, preferred_format=None) -> dict:
     }
 
 
+# ---------------------------------------------------------------------------
+# Shared FlareSolverr helpers for Cloudflare-fronted sources
+# ---------------------------------------------------------------------------
+
+class FlareBlocked(Exception):
+    """Raised when FlareSolverr cannot read a page without solving a challenge."""
+
+
+_FLARE_SESSION_PROXY = {}
+_FLARE_SESSION_LOCKS = {}
+_flare_session_lock = threading.Lock()
+
+
+def _flare_lock_for(session):
+    with _flare_session_lock:
+        lock = _FLARE_SESSION_LOCKS.get(session)
+        if lock is None:
+            lock = threading.Lock()
+            _FLARE_SESSION_LOCKS[session] = lock
+        return lock
+
+
+def _flare_post(payload, timeout):
+    if not config.FLARE_SOLVERR_URL:
+        raise RuntimeError("FlareSolverr URL is not configured")
+    response = _get_direct_session().post(
+        config.FLARE_SOLVERR_URL, json=payload, timeout=timeout
+    )
+    data = response.json()
+    if not isinstance(data, dict):
+        raise RuntimeError("Invalid FlareSolverr response")
+    if data.get("status") != "ok":
+        raise RuntimeError(str(data.get("message") or "FlareSolverr request failed"))
+    return data
+
+
+def _flare_get_solution(url, session, proxy_url=None, post_data=None):
+    """Fetch a page through FlareSolverr and return its `solution` dict.
+
+    Sessions are persistent per `session` name and remember the proxy they
+    were created with; changing the proxy recreates the session. Cloudflare
+    challenge pages raise `FlareBlocked`.
+    """
+    max_ms = int(getattr(config, "FLARE_SOLVERR_TIMEOUT_MS", 45000) or 45000)
+    request_timeout = (5, max_ms / 1000.0 + 15)
+    proxy_url = str(proxy_url or "")
+
+    with _flare_lock_for(session):
+        last_error = None
+        for _attempt in range(2):
+            try:
+                if _FLARE_SESSION_PROXY.get(session) != proxy_url:
+                    try:
+                        _flare_post(
+                            {"cmd": "sessions.destroy", "session": session},
+                            timeout=(3, 8),
+                        )
+                    except Exception:
+                        pass
+                    _flare_post(
+                        {
+                            "cmd": "sessions.create",
+                            "session": session,
+                            "proxy": {"url": proxy_url},
+                        },
+                        timeout=(5, 15),
+                    )
+                    _FLARE_SESSION_PROXY[session] = proxy_url
+
+                payload = {
+                    "cmd": "request.post" if post_data is not None else "request.get",
+                    "session": session,
+                    "url": url,
+                    "maxTimeout": max_ms,
+                }
+                if post_data is not None:
+                    payload["postData"] = post_data
+                data = _flare_post(payload, timeout=request_timeout)
+                solution = data.get("solution") or {}
+                status = solution.get("status")
+                html = solution.get("response") or ""
+                if is_challenge_page(status, html):
+                    raise FlareBlocked("Cloudflare challenge page")
+                if isinstance(status, int) and status >= 400:
+                    raise RuntimeError(f"Page returned HTTP {status}")
+                return solution
+            except FlareBlocked:
+                _FLARE_SESSION_PROXY.pop(session, None)
+                raise
+            except Exception as exc:
+                _FLARE_SESSION_PROXY.pop(session, None)
+                lowered = str(exc).lower()
+                if "challenge" in lowered or "timeout after" in lowered:
+                    raise FlareBlocked(str(exc))
+                last_error = exc
+        if last_error is not None:
+            raise last_error
+        raise RuntimeError("FlareSolverr request failed")
+
+
+def _flare_fetch_html(url, session, proxy_url=None, post_data=None):
+    solution = _flare_get_solution(
+        url, session, proxy_url=proxy_url, post_data=post_data
+    )
+    return str(solution.get("response") or "")
+
+
+def _session_from_solution(solution):
+    """Build a requests session that reuses FlareSolverr's cookies and UA."""
+    session = requests.Session()
+    user_agent = solution.get("userAgent") if isinstance(solution, dict) else None
+    if user_agent:
+        session.headers.update({"User-Agent": str(user_agent)})
+    for cookie in (solution.get("cookies") if isinstance(solution, dict) else None) or []:
+        try:
+            session.cookies.set(
+                cookie.get("name"),
+                cookie.get("value"),
+                domain=cookie.get("domain") or "",
+                path=cookie.get("path") or "/",
+            )
+        except Exception:
+            continue
+    return session
+
+
+def _unique_key_for_url(url, fallback=""):
+    text = str(url or fallback or "")
+    return hashlib.md5(text.encode("utf-8", "replace")).hexdigest()[:12] or "download"
+
+
+def _ext_from_url(url):
+    path = urllib.parse.urlparse(str(url or "")).path
+    return os.path.splitext(path)[1].lstrip(".").lower()
+
+
+def _pick_link_for_extension(links, extension):
+    wanted = {
+        token.strip().upper()
+        for token in re.split(r"[+,/]", str(extension or ""))
+        if token.strip()
+    }
+
+    def _link_ext(item):
+        ext = _ext_from_url(item.get("url", "")).upper()
+        if not ext:
+            match = _EXT_RE.search(
+                f"{item.get('text') or ''} {item.get('url') or ''}"
+            )
+            ext = match.group(1).upper() if match else ""
+        return ext
+
+    for item in links:
+        if wanted and _link_ext(item) in wanted:
+            return item, _link_ext(item)
+    if links:
+        return links[0], _link_ext(links[0])
+    return None, ""
+
+
+def _extract_download_url_from_html(html, base_url=""):
+    """Pull a direct download URL out of an interstitial page."""
+    text = str(html or "")
+    for pattern in (
+        r"location\.href\s*=\s*['\"]([^'\"]+)['\"]",
+        r"window\.location(?:\.href)?\s*=\s*['\"]([^'\"]+)['\"]",
+        r"window\.open\(\s*['\"]([^'\"]+)['\"]",
+    ):
+        match = re.search(pattern, text, re.I)
+        if match:
+            candidate = match.group(1).replace("\\/", "/").replace("&amp;", "&")
+            return urllib.parse.urljoin(base_url, candidate)
+    soup = BeautifulSoup(text, "html.parser")
+    for anchor in soup.find_all("a", href=True):
+        href = str(anchor.get("href") or "").strip()
+        if not href or href.startswith(("#", "javascript:", "mailto:")):
+            continue
+        label = anchor.get_text(" ", strip=True).lower()
+        if (
+            "download" in label
+            or "click here" in label
+            or _EXT_RE.search(urllib.parse.urlparse(href).path or "")
+            or re.search(r"/d/[A-Za-z0-9]", href)
+        ):
+            return urllib.parse.urljoin(base_url, href)
+    return ""
+
+
+# ---------------------------------------------------------------------------
+# ebook-hunter.org (direct search; tiny-files.com download with hCaptcha)
+# ---------------------------------------------------------------------------
+
+def build_ebookhunter_search_url(query, base_url=None):
+    base = str(
+        base_url or config.EBOOKHUNTER_BASE_URL or "https://ebook-hunter.org"
+    ).strip().rstrip("/")
+    return f"{base}/search/?keyword={urllib.parse.quote_plus(str(query or ''))}"
+
+
+def _parse_ebookhunter_info(info_el):
+    author = ""
+    year = ""
+    extension = ""
+    if info_el is None:
+        return author, year, extension
+    raw = info_el.get_text("\n", strip=True)
+    first_line = raw.split("\n")[0] if raw else ""
+    for idx, part in enumerate(p.strip() for p in first_line.split("|")):
+        if not part:
+            continue
+        if idx == 0 and part.upper() in _FORCODER_BOOK_FORMATS:
+            extension = part.upper()
+            continue
+        if not year:
+            year_match = _YEAR_RE.search(part)
+            if year_match and not part.lower().startswith("author"):
+                year = year_match.group(1)
+        if part.lower().startswith("author"):
+            author_match = re.match(r"author\s*:\s*(.+)", part, re.I)
+            if author_match:
+                author = author_match.group(1).strip()
+    return author, year, extension
+
+
+def parse_ebookhunter_results(soup, page_url=None, preferred_format=None):
+    base = str(
+        page_url or config.EBOOKHUNTER_BASE_URL or "https://ebook-hunter.org"
+    )
+    allowed = _allowed_formats(preferred_format)
+    results = []
+    for card in soup.select("article.index_box, article"):
+        title_link = card.select_one(
+            ".index_box_title a[href], .list_title a[href]"
+        )
+        if title_link is None:
+            continue
+        href = str(title_link.get("href") or "").strip()
+        if not href:
+            continue
+        title = _fix_mojibake(" ".join(title_link.get_text(" ", strip=True).split()))
+        if not title:
+            continue
+        author, year, extension = _parse_ebookhunter_info(
+            card.select_one(".index_box_info")
+        )
+        if author and title.lower().endswith(" by " + author.lower()):
+            title = title[: -(len(author) + 4)].strip() or title
+        if allowed is not None and extension and extension not in allowed:
+            continue
+        results.append({
+            "title": title,
+            "author": author or "Unknown Author",
+            "year": year,
+            "extension": extension,
+            "size": "",
+            "size_bytes": None,
+            "md5": "",
+            "url": urllib.parse.urljoin(base, href),
+            "download_url": "",
+            "source": "ebookhunter",
+            "downloadable": True,
+        })
+    return results
+
+
+def ebookhunter_search_books(query, preferred_format=None):
+    search_url = build_ebookhunter_search_url(query)
+    try:
+        response = _get_direct_session().get(search_url, timeout=(10, 25))
+    except Exception as exc:
+        logger.warning(f"[ebookhunter] Search failed: {exc}")
+        return {
+            "results": [], "status": "unavailable",
+            "search_url": search_url, "domain": "ebook-hunter.org",
+        }
+    status = getattr(response, "status_code", 200)
+    text = str(getattr(response, "text", "") or "")
+    if is_challenge_page(status, text) or not _response_ok(response):
+        return {
+            "results": [],
+            "status": "protected" if is_challenge_page(status, text) else "unavailable",
+            "search_url": search_url,
+            "domain": "ebook-hunter.org",
+        }
+    soup = BeautifulSoup(text, "html.parser")
+    results = parse_ebookhunter_results(soup, search_url, preferred_format)
+    results = ranking.dedupe_books(results)
+    return {
+        "results": results, "status": "ok",
+        "search_url": search_url, "domain": "ebook-hunter.org",
+    }
+
+
+def _parse_tiny_files_form(html, page_url):
+    soup = BeautifulSoup(str(html or ""), "html.parser")
+    form = None
+    for candidate in soup.find_all("form"):
+        if candidate.find("input", {"name": "rand"}) and candidate.find(
+            "input", {"name": "op"}
+        ):
+            form = candidate
+            break
+    if form is None:
+        return None
+    data = {}
+    for field in form.find_all("input"):
+        name = field.get("name")
+        if not name or str(field.get("type") or "").lower() == "submit":
+            continue
+        data[str(name)] = str(field.get("value") or "")
+    hcaptcha = soup.select_one(".h-captcha[data-sitekey]")
+    recaptcha = soup.select_one(".g-recaptcha[data-sitekey]")
+    action = str(form.get("action") or "").strip()
+    return {
+        "action": urllib.parse.urljoin(page_url, action) if action else page_url,
+        "data": data,
+        "hcaptcha_sitekey": str(hcaptcha.get("data-sitekey") or "") if hcaptcha else "",
+        "recaptcha_sitekey": str(recaptcha.get("data-sitekey") or "") if recaptcha else "",
+    }
+
+
+def _download_tiny_files(link_url, dest_dir, unique_key, filename):
+    session = requests.Session()
+    session.headers.update({"User-Agent": config.BROWSER_USER_AGENT})
+    try:
+        response = session.get(link_url, timeout=(10, 30))
+    except Exception as exc:
+        raise DownloadError(f"Could not open file page: {exc}")
+    if not _response_ok(response):
+        raise DownloadError(
+            f"File page returned HTTP {getattr(response, 'status_code', '?')}"
+        )
+    page_url = str(getattr(response, "url", link_url) or link_url)
+    html = str(getattr(response, "text", "") or "")
+    parsed = _parse_tiny_files_form(html, page_url)
+    if parsed is None:
+        direct = _extract_download_url_from_html(html, page_url)
+        if not direct:
+            raise DownloadError("Could not find a download link on the file page.")
+        return _stream_download(session, direct, dest_dir, unique_key, filename)
+
+    data = dict(parsed["data"])
+    if parsed["hcaptcha_sitekey"] or parsed["recaptcha_sitekey"]:
+        if parsed["hcaptcha_sitekey"]:
+            token = captcha_solver.solve_hcaptcha(
+                parsed["hcaptcha_sitekey"], page_url
+            )
+        else:
+            token = captcha_solver.solve_recaptcha_v2(
+                parsed["recaptcha_sitekey"], page_url
+            )
+        if not token:
+            raise DownloadError(
+                "This download mirror is captcha-gated. Configure "
+                "CAPTCHA_SOLVER_API_KEY to solve captchas automatically, "
+                "or open the book page."
+            )
+        data["h-captcha-response"] = token
+        data["g-recaptcha-response"] = token
+    if not data.get("method_free"):
+        data["method_free"] = "Free Download"
+    data.setdefault("referer", link_url)
+    netloc = urllib.parse.urlparse(page_url).netloc or "tiny-files.com"
+    try:
+        submitted = session.post(
+            parsed["action"],
+            data=data,
+            headers={"Referer": page_url, "Origin": f"https://{netloc}"},
+            timeout=(10, 40),
+            allow_redirects=False,
+        )
+    except Exception as exc:
+        raise DownloadError(f"Download form submission failed: {exc}")
+    status = getattr(submitted, "status_code", 200)
+    location = ""
+    headers_obj = getattr(submitted, "headers", None)
+    if headers_obj is not None:
+        try:
+            location = str(headers_obj.get("location") or "")
+        except Exception:
+            location = ""
+    if isinstance(status, int) and 300 <= status < 400 and location:
+        target = urllib.parse.urljoin(parsed["action"], location)
+    else:
+        body = str(getattr(submitted, "text", "") or "")
+        target = _extract_download_url_from_html(body, parsed["action"])
+        if not target:
+            err_match = re.search(r'class="err"[^>]*>([^<]+)<', body, re.I)
+            detail = err_match.group(1).strip() if err_match else ""
+            message = "Could not get the download link"
+            if detail:
+                message += f" ({detail})"
+            raise DownloadError(message + ".")
+    return _stream_download(session, target, dest_dir, unique_key, filename)
+
+
+def download_ebookhunter_book(book, dest_dir=None):
+    target_dir = dest_dir or config.BOOKS_DIR
+    detail_url = str(book.get("url") or "").strip()
+    if not detail_url:
+        raise DownloadError("This ebook-hunter result has no book page URL.")
+    size = book.get("size_bytes")
+    if isinstance(size, (int, float)) and size > MAX_DOWNLOAD_BYTES:
+        max_mb = MAX_DOWNLOAD_BYTES // (1024 * 1024)
+        raise DownloadError(f"File exceeds the maximum download limit ({max_mb} MB).")
+    try:
+        response = _get_direct_session().get(detail_url, timeout=(10, 25))
+    except Exception as exc:
+        raise DownloadError(f"Could not open ebook-hunter page: {exc}")
+    if not _response_ok(response):
+        raise DownloadError(
+            f"ebook-hunter page returned HTTP {getattr(response, 'status_code', '?')}"
+        )
+    soup = BeautifulSoup(str(getattr(response, "text", "") or ""), "html.parser")
+    links = []
+    for anchor in soup.select(".download-block a[href], .to-lock a[href]"):
+        href = str(anchor.get("href") or "").strip()
+        if not href:
+            continue
+        links.append({
+            "url": urllib.parse.urljoin(detail_url, href),
+            "text": anchor.get_text(" ", strip=True),
+        })
+    if not links:
+        raise DownloadError("No download link found on the ebook-hunter page.")
+    chosen, ext = _pick_link_for_extension(links, book.get("extension"))
+    if not ext:
+        ext = str(book.get("extension") or "epub").split(",")[0].strip().lower() or "epub"
+    filename = _safe_filename(book.get("title", "book"), ext)
+    unique = _unique_key_for_url(chosen["url"])
+    return _download_tiny_files(chosen["url"], target_dir, unique, filename)
+
+
+# ---------------------------------------------------------------------------
+# scanlibs.com / coderprog.com (WordPress, same engine as forcoder; hCaptcha)
+# ---------------------------------------------------------------------------
+
+_WORDPRESS_CAPTCHA_SITES = {
+    "scanlibs": ("scanlibs.com", "SCANLIBS_BASE_URL", "archivia-scanlibs"),
+    "coderprog": ("coderprog.com", "CODERPROG_BASE_URL", "archivia-coderprog"),
+}
+
+
+def _wp_site_info(source):
+    domain, config_attr, session_name = _WORDPRESS_CAPTCHA_SITES[source]
+    base = str(
+        getattr(config, config_attr, "") or f"https://{domain}"
+    ).strip().rstrip("/")
+    return domain, base, session_name
+
+
+def _wp_site_search(source, query, preferred_format=None):
+    domain, base, session_name = _wp_site_info(source)
+    search_url = f"{base}/?s={urllib.parse.quote_plus(str(query or ''))}"
+    try:
+        html = _flare_fetch_html(search_url, session_name)
+    except FlareBlocked as exc:
+        logger.warning(f"[{source}] Protected by Cloudflare: {exc}")
+        return {
+            "results": [], "status": "protected",
+            "search_url": search_url, "domain": domain,
+        }
+    except Exception as exc:
+        logger.warning(f"[{source}] Search failed: {exc}")
+        return {
+            "results": [], "status": "unavailable",
+            "search_url": search_url, "domain": domain,
+        }
+    soup = BeautifulSoup(html, "html.parser")
+    results = parse_forcoder_results(soup, search_url, preferred_format)
+    for item in results:
+        item["source"] = source
+        item["downloadable"] = True
+    results = ranking.dedupe_books(results)
+    return {
+        "results": results, "status": "ok",
+        "search_url": search_url, "domain": domain,
+    }
+
+
+def scanlibs_search_books(query, preferred_format=None):
+    return _wp_site_search("scanlibs", query, preferred_format)
+
+
+def coderprog_search_books(query, preferred_format=None):
+    return _wp_site_search("coderprog", query, preferred_format)
+
+
+def _wp_captcha_links_from_html(links_html, base_url):
+    soup = BeautifulSoup(str(links_html or ""), "html.parser")
+    links = []
+    for anchor in soup.find_all("a", href=True):
+        href = str(anchor.get("href") or "").strip()
+        if not href or href.startswith(("#", "javascript:")):
+            continue
+        links.append({
+            "url": urllib.parse.urljoin(base_url, href),
+            "text": anchor.get_text(" ", strip=True),
+        })
+    return links
+
+
+def download_wp_captcha_book(source, book, dest_dir=None):
+    target_dir = dest_dir or config.BOOKS_DIR
+    domain, base, session_name = _wp_site_info(source)
+    detail_url = str(book.get("url") or "").strip()
+    if not detail_url:
+        raise DownloadError(f"This {source} result has no book page URL.")
+    try:
+        solution = _flare_get_solution(detail_url, session_name)
+    except FlareBlocked as exc:
+        raise DownloadError(f"{domain} is protected by Cloudflare: {exc}")
+    except Exception as exc:
+        raise DownloadError(f"Could not open {domain} page: {exc}")
+    session = _session_from_solution(solution)
+    page_html = str(solution.get("response") or "")
+    try:
+        direct_page = session.get(detail_url, timeout=(10, 25))
+        direct_status = getattr(direct_page, "status_code", 200)
+        direct_text = str(getattr(direct_page, "text", "") or "")
+        if _response_ok(direct_page) and not is_challenge_page(direct_status, direct_text):
+            page_html = direct_text or page_html
+    except Exception:
+        pass
+    soup = BeautifulSoup(page_html, "html.parser")
+    csrf_el = soup.find("input", {"name": "csrf_token"})
+    timestamp_el = soup.find("input", {"name": "token_timestamp"})
+    csrf = str(csrf_el.get("value") or "") if csrf_el else ""
+    timestamp = str(timestamp_el.get("value") or "") if timestamp_el else ""
+    post_id_match = re.search(r"const\s+postId\s*=\s*['\"]?(\d+)", page_html)
+    post_id = post_id_match.group(1) if post_id_match else ""
+    hcaptcha_el = soup.select_one(".h-captcha[data-sitekey]")
+    recaptcha_el = soup.select_one(".g-recaptcha[data-sitekey]")
+    if not (post_id and csrf and timestamp):
+        raise DownloadError(f"{domain} did not expose its download-links form.")
+
+    token = ""
+    if hcaptcha_el is not None:
+        token = captcha_solver.solve_hcaptcha(
+            str(hcaptcha_el.get("data-sitekey") or ""), detail_url
+        )
+    elif recaptcha_el is not None:
+        token = captcha_solver.solve_recaptcha_v2(
+            str(recaptcha_el.get("data-sitekey") or ""), detail_url
+        )
+    if not token:
+        raise DownloadError(
+            f"{domain} download links are behind a captcha. Configure "
+            "CAPTCHA_SOLVER_API_KEY to solve captchas automatically, "
+            "or open the book page."
+        )
+
+    try:
+        ajax = session.post(
+            f"{base}/wp-admin/admin-ajax.php",
+            data={
+                "action": "captcha",
+                "post_id": post_id,
+                "token": token,
+                "csrf_token": csrf,
+                "token_timestamp": timestamp,
+            },
+            headers={
+                "X-Requested-With": "XMLHttpRequest",
+                "Referer": detail_url,
+                "Origin": base,
+            },
+            timeout=(10, 30),
+        )
+    except Exception as exc:
+        raise DownloadError(f"Captcha verification request failed: {exc}")
+    try:
+        payload = ajax.json()
+    except Exception:
+        payload = None
+    if not isinstance(payload, dict):
+        raise DownloadError(f"{domain} returned an unexpected captcha response.")
+    if not payload.get("success"):
+        detail = str(payload.get("data") or payload.get("message") or "captcha rejected")
+        raise DownloadError(f"{domain} captcha failed: {detail}")
+    links_html = payload.get("html") or payload.get("data") or ""
+    links = _wp_captcha_links_from_html(links_html, detail_url)
+    if not links:
+        raise DownloadError(f"{domain} returned no download links after captcha.")
+    chosen, ext = _pick_link_for_extension(links, book.get("extension"))
+    if not ext:
+        ext = str(book.get("extension") or "pdf").split(",")[0].strip().lower() or "pdf"
+    filename = _safe_filename(book.get("title", "book"), ext)
+    unique = _unique_key_for_url(chosen["url"])
+    return _stream_download(session, chosen["url"], target_dir, unique, filename)
+
+
+# ---------------------------------------------------------------------------
+# oceanofpdf.com (FlareSolverr + DoH; downloads via signed fs*.oceanofpdf.com)
+# ---------------------------------------------------------------------------
+
+_OCEANOFPDF_SESSION = "archivia-oceanofpdf"
+
+
+def build_oceanofpdf_search_url(query, base_url=None):
+    base = str(
+        base_url or config.OCEANOFPDF_BASE_URL or "https://oceanofpdf.com"
+    ).strip().rstrip("/")
+    return f"{base}/?s={urllib.parse.quote_plus(str(query or ''))}"
+
+
+def parse_oceanofpdf_results(soup, page_url=None, preferred_format=None):
+    base = str(page_url or config.OCEANOFPDF_BASE_URL or "https://oceanofpdf.com")
+    results = []
+    for article in soup.select("article"):
+        link = article.select_one("h2.entry-title a[href], .entry-title a[href]")
+        if link is None:
+            continue
+        href = str(link.get("href") or "").strip()
+        if not href:
+            continue
+        title = _fix_mojibake(" ".join(link.get_text(" ", strip=True).split()))
+        if not title:
+            continue
+        meta_text = " ".join(article.get_text(" ", strip=True).split())
+        author = ""
+        author_match = re.search(
+            r"Author\s*:\s*(.+?)(?:\s+(?:Language|Genre)\s*:|$)", meta_text
+        )
+        if author_match:
+            author = author_match.group(1).strip()
+        year = ""
+        time_el = article.find("time")
+        if time_el is not None:
+            year_match = _YEAR_RE.search(time_el.get_text(" ", strip=True))
+            if year_match:
+                year = year_match.group(1)
+        if not year:
+            year_match = _YEAR_RE.search(meta_text)
+            if year_match:
+                year = year_match.group(1)
+        results.append({
+            "title": title,
+            "author": author or "Unknown Author",
+            "year": year,
+            "extension": "PDF",
+            "size": "",
+            "size_bytes": None,
+            "md5": "",
+            "url": urllib.parse.urljoin(base, href),
+            "download_url": "",
+            "source": "oceanofpdf",
+            "downloadable": True,
+        })
+    return results
+
+
+def oceanofpdf_search_books(query, preferred_format=None):
+    search_url = build_oceanofpdf_search_url(query)
+    proxy = doh_proxy.proxy_url()
+    try:
+        html = _flare_fetch_html(search_url, _OCEANOFPDF_SESSION, proxy_url=proxy)
+    except FlareBlocked as exc:
+        logger.warning(f"[oceanofpdf] Protected by Cloudflare: {exc}")
+        return {
+            "results": [], "status": "protected",
+            "search_url": search_url, "domain": "oceanofpdf.com",
+        }
+    except Exception as exc:
+        logger.warning(f"[oceanofpdf] Search failed: {exc}")
+        return {
+            "results": [], "status": "unavailable",
+            "search_url": search_url, "domain": "oceanofpdf.com",
+        }
+    soup = BeautifulSoup(html, "html.parser")
+    results = parse_oceanofpdf_results(soup, search_url, preferred_format)
+    results = ranking.dedupe_books(results)
+    return {
+        "results": results, "status": "ok",
+        "search_url": search_url, "domain": "oceanofpdf.com",
+    }
+
+
+def _parse_oceanofpdf_forms(html, page_url):
+    soup = BeautifulSoup(str(html or ""), "html.parser")
+    forms = []
+    for form in soup.find_all("form"):
+        action = str(form.get("action") or "")
+        if "Fetching_Resource" not in action:
+            continue
+        data = {}
+        for field in form.find_all("input"):
+            name = field.get("name")
+            if not name or str(field.get("type") or "").lower() == "submit":
+                continue
+            data[str(name)] = str(field.get("value") or "")
+        if data.get("filename"):
+            forms.append({
+                "action": urllib.parse.urljoin(page_url, action),
+                "data": data,
+            })
+    return forms
+
+
+def _extract_oceanofpdf_download_url(html):
+    text = str(html or "")
+    match = re.search(r"DOWNLOAD_URL\s*=\s*[\"']([^\"']+)[\"']", text)
+    if match:
+        url = match.group(1)
+    else:
+        match = re.search(r"https?://fs\d+\.oceanofpdf\.com/[^\s\"'<>]+", text)
+        url = match.group(0) if match else ""
+    url = url.replace("\\u0026", "&").replace("\\/", "/").replace("&amp;", "&")
+    return url.strip()
+
+
+def download_oceanofpdf_book(book, dest_dir=None):
+    target_dir = dest_dir or config.BOOKS_DIR
+    detail_url = str(book.get("url") or "").strip()
+    if not detail_url:
+        raise DownloadError("This OceanofPDF result has no book page URL.")
+    proxy = doh_proxy.proxy_url()
+    try:
+        detail_html = _flare_fetch_html(
+            detail_url, _OCEANOFPDF_SESSION, proxy_url=proxy
+        )
+    except FlareBlocked as exc:
+        raise DownloadError(f"OceanofPDF is protected by Cloudflare: {exc}")
+    except Exception as exc:
+        raise DownloadError(f"Could not open OceanofPDF page: {exc}")
+    forms = _parse_oceanofpdf_forms(detail_html, detail_url)
+    if not forms:
+        direct = _extract_download_url_from_html(detail_html, detail_url)
+        if direct:
+            ext = _ext_from_url(direct) or "pdf"
+            session = requests.Session()
+            session.headers.update({"User-Agent": config.BROWSER_USER_AGENT})
+            return _stream_download(
+                session, direct, target_dir,
+                _unique_key_for_url(direct),
+                _safe_filename(book.get("title", "book"), ext),
+            )
+        raise DownloadError("No download form found on the OceanofPDF page.")
+    form = forms[0]
+    wanted = {
+        token.strip().upper()
+        for token in re.split(r"[+,/]", str(book.get("extension") or ""))
+        if token.strip()
+    }
+    if wanted:
+        for candidate in forms:
+            ext = os.path.splitext(
+                str(candidate["data"].get("filename") or "")
+            )[1].lstrip(".").upper()
+            if ext in wanted:
+                form = candidate
+                break
+    filename_hint = str(form["data"].get("filename") or "")
+    ext = os.path.splitext(filename_hint)[1].lstrip(".").lower() or "pdf"
+    post_data = urllib.parse.urlencode(form["data"])
+    try:
+        solution = _flare_get_solution(
+            form["action"], _OCEANOFPDF_SESSION,
+            proxy_url=proxy, post_data=post_data,
+        )
+    except FlareBlocked as exc:
+        raise DownloadError(f"OceanofPDF download page is protected by Cloudflare: {exc}")
+    except Exception as exc:
+        raise DownloadError(f"OceanofPDF download request failed: {exc}")
+    direct_url = _extract_oceanofpdf_download_url(solution.get("response") or "")
+    if not direct_url:
+        raise DownloadError("OceanofPDF did not return a download URL.")
+    session = requests.Session()
+    session.headers.update({"User-Agent": config.BROWSER_USER_AGENT})
+    filename = _safe_filename(
+        book.get("title") or filename_hint or "book", ext
+    )
+    return _stream_download(
+        session, direct_url, target_dir,
+        _unique_key_for_url(direct_url), filename,
+    )
+
+
+# ---------------------------------------------------------------------------
+# freemagazines.top (direct search; easyupload.us direct download)
+# ---------------------------------------------------------------------------
+
+def build_freemagazines_search_url(query, base_url=None):
+    base = str(
+        base_url or config.FREEMAGAZINES_BASE_URL or "https://freemagazines.top"
+    ).strip().rstrip("/")
+    return f"{base}/?s={urllib.parse.quote_plus(str(query or ''))}"
+
+
+def parse_freemagazines_results(soup, page_url=None, preferred_format=None):
+    base = str(
+        page_url or config.FREEMAGAZINES_BASE_URL or "https://freemagazines.top"
+    )
+    allowed = _allowed_formats(preferred_format)
+    if allowed is not None and "PDF" not in allowed:
+        return []
+    results = []
+    for card in soup.select("article"):
+        link = card.select_one("h2.entry-title a[href], .entry-title a[href]")
+        if link is None:
+            continue
+        href = str(link.get("href") or "").strip()
+        if not href:
+            continue
+        title = _fix_mojibake(" ".join(link.get_text(" ", strip=True).split()))
+        if not title:
+            continue
+        year = ""
+        year_match = _YEAR_RE.search(title)
+        if year_match:
+            year = year_match.group(1)
+        results.append({
+            "title": title,
+            "author": "",
+            "year": year,
+            "extension": "PDF",
+            "size": "",
+            "size_bytes": None,
+            "md5": "",
+            "url": urllib.parse.urljoin(base, href),
+            "download_url": "",
+            "source": "freemagazines",
+            "downloadable": True,
+        })
+    return results
+
+
+def freemagazines_search_books(query, preferred_format=None):
+    search_url = build_freemagazines_search_url(query)
+    try:
+        response = _get_direct_session().get(search_url, timeout=(10, 25))
+    except Exception as exc:
+        logger.warning(f"[freemagazines] Search failed: {exc}")
+        return {
+            "results": [], "status": "unavailable",
+            "search_url": search_url, "domain": "freemagazines.top",
+        }
+    status = getattr(response, "status_code", 200)
+    text = str(getattr(response, "text", "") or "")
+    if is_challenge_page(status, text) or not _response_ok(response):
+        return {
+            "results": [],
+            "status": "protected" if is_challenge_page(status, text) else "unavailable",
+            "search_url": search_url,
+            "domain": "freemagazines.top",
+        }
+    soup = BeautifulSoup(text, "html.parser")
+    results = parse_freemagazines_results(soup, search_url, preferred_format)
+    results = ranking.dedupe_books(results)
+    return {
+        "results": results, "status": "ok",
+        "search_url": search_url, "domain": "freemagazines.top",
+    }
+
+
+def _resolve_easyupload_download(preview_url, session, dest_dir, unique_key, filename):
+    try:
+        page = session.get(preview_url, timeout=(10, 30))
+    except Exception as exc:
+        raise DownloadError(f"Could not open download page: {exc}")
+    if not _response_ok(page):
+        raise DownloadError(
+            f"Download page returned HTTP {getattr(page, 'status_code', '?')}"
+        )
+    html = str(getattr(page, "text", "") or "")
+    csrf_match = re.search(
+        r'<meta[^>]+name=["\']csrf-token["\'][^>]+content=["\']([^"\']+)["\']',
+        html,
+        re.I,
+    ) or re.search(
+        r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+name=["\']csrf-token["\']',
+        html,
+        re.I,
+    )
+    if not csrf_match:
+        raise DownloadError("Download page did not expose a CSRF token.")
+    csrf = csrf_match.group(1)
+    parsed = urllib.parse.urlsplit(preview_url)
+    segments = [segment for segment in parsed.path.split("/") if segment]
+    item_id = ""
+    if "preview" in segments:
+        index = segments.index("preview")
+        if index > 0:
+            item_id = segments[index - 1]
+    if not item_id and segments:
+        item_id = segments[0]
+    if not item_id:
+        raise DownloadError("Could not determine the file id from the download URL.")
+    create_url = f"{parsed.scheme}://{parsed.netloc}/{item_id}/download/create"
+    try:
+        created = session.post(
+            create_url,
+            data={"_token": csrf},
+            headers={
+                "X-CSRF-TOKEN": csrf,
+                "Accept": "application/json",
+                "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+                "Referer": preview_url,
+            },
+            timeout=(10, 30),
+        )
+    except Exception as exc:
+        raise DownloadError(f"Download create request failed: {exc}")
+    try:
+        payload = created.json()
+    except Exception:
+        payload = None
+    if not isinstance(payload, dict) or not payload.get("download_link"):
+        raise DownloadError("File host did not return a direct download link.")
+    direct = str(payload["download_link"]).replace("\\/", "/")
+    session.headers["Referer"] = preview_url
+    return _stream_download(session, direct, dest_dir, unique_key, filename)
+
+
+def download_freemagazines_book(book, dest_dir=None):
+    target_dir = dest_dir or config.BOOKS_DIR
+    detail_url = str(book.get("url") or "").strip()
+    if not detail_url:
+        raise DownloadError("This Free Magazines result has no page URL.")
+    session = requests.Session()
+    session.headers.update({"User-Agent": config.BROWSER_USER_AGENT})
+    try:
+        response = session.get(detail_url, timeout=(10, 25))
+    except Exception as exc:
+        raise DownloadError(f"Could not open Free Magazines page: {exc}")
+    if not _response_ok(response):
+        raise DownloadError(
+            f"Free Magazines page returned HTTP {getattr(response, 'status_code', '?')}"
+        )
+    soup = BeautifulSoup(str(getattr(response, "text", "") or ""), "html.parser")
+    preview_url = ""
+    for anchor in soup.find_all("a", href=True):
+        href = str(anchor.get("href") or "").strip()
+        if "easyupload" in href and "/preview" in href:
+            preview_url = href
+            break
+    if not preview_url:
+        for anchor in soup.find_all("a", href=True):
+            href = str(anchor.get("href") or "").strip()
+            if re.search(r"/[A-Za-z0-9]{6,}/preview", href):
+                preview_url = href
+                break
+    if not preview_url:
+        raise DownloadError("No supported download link found on the magazine page.")
+    ext = str(book.get("extension") or "pdf").split(",")[0].strip().lower() or "pdf"
+    filename = _safe_filename(book.get("title", "magazine"), ext)
+    unique = _unique_key_for_url(preview_url)
+    return _resolve_easyupload_download(preview_url, session, target_dir, unique, filename)
+
+
+# ---------------------------------------------------------------------------
+# getcomics.org (direct search; /dls/ redirector -> direct file host)
+# ---------------------------------------------------------------------------
+
+def build_getcomics_search_url(query, base_url=None):
+    base = str(
+        base_url or config.GETCOMICS_BASE_URL or "https://getcomics.org"
+    ).strip().rstrip("/")
+    return f"{base}/?s={urllib.parse.quote_plus(str(query or ''))}"
+
+
+def parse_getcomics_results(soup, page_url=None, preferred_format=None):
+    base = str(page_url or config.GETCOMICS_BASE_URL or "https://getcomics.org")
+    results = []
+    for card in soup.select("article.post, article"):
+        link = card.select_one(
+            "h1.post-title a[href], .post-title a[href], h2.post-title a[href]"
+        )
+        if link is None:
+            continue
+        href = str(link.get("href") or "").strip()
+        if not href:
+            continue
+        title = _fix_mojibake(" ".join(link.get_text(" ", strip=True).split()))
+        if not title:
+            continue
+        excerpt_el = card.select_one(".post-excerpt")
+        excerpt = (
+            " ".join(excerpt_el.get_text(" ", strip=True).split())
+            if excerpt_el is not None else ""
+        )
+        year = ""
+        year_match = re.search(r"Year\s*:\s*((?:19|20)\d{2})", excerpt, re.I)
+        if year_match:
+            year = year_match.group(1)
+        if not year:
+            year_match = _YEAR_RE.search(title)
+            if year_match:
+                year = year_match.group(1)
+        size = ""
+        size_match = re.search(
+            r"Size\s*:\s*([\d.]+\s*(?:TB|GB|MB|KB))", excerpt, re.I
+        )
+        if size_match:
+            size = size_match.group(1)
+        extension = ""
+        ext_match = _EXT_RE.search(f"{excerpt} {title}")
+        if ext_match:
+            extension = ext_match.group(1).upper()
+        results.append({
+            "title": title,
+            "author": "",
+            "year": year,
+            "extension": extension,
+            "size": size,
+            "size_bytes": parse_size_bytes(size) if size else None,
+            "md5": "",
+            "url": urllib.parse.urljoin(base, href),
+            "download_url": "",
+            "source": "getcomics",
+            "downloadable": True,
+        })
+    return results
+
+
+def getcomics_search_books(query, preferred_format=None):
+    search_url = build_getcomics_search_url(query)
+    try:
+        response = _get_direct_session().get(search_url, timeout=(10, 25))
+    except Exception as exc:
+        logger.warning(f"[getcomics] Search failed: {exc}")
+        return {
+            "results": [], "status": "unavailable",
+            "search_url": search_url, "domain": "getcomics.org",
+        }
+    status = getattr(response, "status_code", 200)
+    text = str(getattr(response, "text", "") or "")
+    if is_challenge_page(status, text) or not _response_ok(response):
+        return {
+            "results": [],
+            "status": "protected" if is_challenge_page(status, text) else "unavailable",
+            "search_url": search_url,
+            "domain": "getcomics.org",
+        }
+    soup = BeautifulSoup(text, "html.parser")
+    results = parse_getcomics_results(soup, search_url, preferred_format)
+    results = ranking.dedupe_books(results)
+    return {
+        "results": results, "status": "ok",
+        "search_url": search_url, "domain": "getcomics.org",
+    }
+
+
+_COMIC_EXTENSIONS = {"cbz", "cbr", "pdf", "zip", "rar", "epub"}
+
+
+def download_getcomics_book(book, dest_dir=None):
+    target_dir = dest_dir or config.BOOKS_DIR
+    detail_url = str(book.get("url") or "").strip()
+    if not detail_url:
+        raise DownloadError("This GetComics result has no page URL.")
+    session = requests.Session()
+    session.headers.update({"User-Agent": config.BROWSER_USER_AGENT})
+    try:
+        response = session.get(detail_url, timeout=(10, 30))
+    except Exception as exc:
+        raise DownloadError(f"Could not open GetComics page: {exc}")
+    if not _response_ok(response):
+        raise DownloadError(
+            f"GetComics page returned HTTP {getattr(response, 'status_code', '?')}"
+        )
+    soup = BeautifulSoup(str(getattr(response, "text", "") or ""), "html.parser")
+    links = [
+        anchor for anchor in soup.select("a[href*='/dls/']")
+        if str(anchor.get("href") or "").strip()
+    ]
+    if not links:
+        raise DownloadError("No download link found on the GetComics page.")
+    chosen = None
+    for anchor in links:
+        if "download now" in anchor.get_text(" ", strip=True).lower():
+            chosen = anchor
+            break
+    if chosen is None:
+        chosen = links[0]
+    dls_url = urllib.parse.urljoin(detail_url, str(chosen.get("href") or ""))
+    try:
+        redirect = session.get(
+            dls_url, headers={"Referer": detail_url},
+            timeout=(10, 30), allow_redirects=False,
+        )
+    except Exception as exc:
+        raise DownloadError(f"GetComics download redirect failed: {exc}")
+    status = getattr(redirect, "status_code", 200)
+    location = ""
+    headers_obj = getattr(redirect, "headers", None)
+    if headers_obj is not None:
+        try:
+            location = str(headers_obj.get("location") or "")
+        except Exception:
+            location = ""
+    if isinstance(status, int) and 300 <= status < 400 and location:
+        target = urllib.parse.urljoin(dls_url, location)
+    else:
+        target = _extract_download_url_from_html(
+            str(getattr(redirect, "text", "") or ""), dls_url
+        )
+        if not target:
+            raise DownloadError("GetComics did not return a download link.")
+    ext = _ext_from_url(target)
+    if ext not in _COMIC_EXTENSIONS:
+        ext = str(book.get("extension") or "cbz").split(",")[0].strip().lower()
+        if ext not in _COMIC_EXTENSIONS:
+            ext = "cbz"
+    filename = _safe_filename(book.get("title", "comic"), ext)
+    session.headers["Referer"] = detail_url
+    return _stream_download(
+        session, target, target_dir, _unique_key_for_url(target), filename
+    )
+
+
 def _parse_libgen_rows(soup, domain, seen=None):
     """Parse Libgen result rows WITHOUT dropping format variants.
 
@@ -1251,11 +2365,22 @@ def download_book(book: dict, dest_dir: str | None = None):
     target_dir = dest_dir or config.BOOKS_DIR
     if not isinstance(book, dict):
         raise DownloadError("This result cannot be downloaded directly.")
-    if book.get("source") in ("libgen", "annas_local") and book.get("md5"):
+    source = str(book.get("source") or "").strip().lower()
+    if source in ("libgen", "annas_local") and book.get("md5"):
         # annas_local books are discovered from the offline Anna's Archive
         # metadata catalog; try the LibGen MD5 download first (mirrored
         # files download directly, others surface the Anna's /md5/ link).
         return download_libgen_book(book, target_dir)
+    if source == "ebookhunter":
+        return download_ebookhunter_book(book, target_dir)
+    if source == "oceanofpdf":
+        return download_oceanofpdf_book(book, target_dir)
+    if source in _WORDPRESS_CAPTCHA_SITES:
+        return download_wp_captcha_book(source, book, target_dir)
+    if source == "freemagazines":
+        return download_freemagazines_book(book, target_dir)
+    if source == "getcomics":
+        return download_getcomics_book(book, target_dir)
     download_url = book.get("download_url")
     if download_url:
         ext = str(book.get("extension") or "").strip()

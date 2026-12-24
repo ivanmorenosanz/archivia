@@ -18,6 +18,7 @@ from telegram.ext import (
     filters,
 )
 
+import captcha_solver
 import config
 import data_fetcher
 import domain_resolver
@@ -154,8 +155,23 @@ _SOURCE_LABELS = {
     "annas": "🌐 Anna's Archive",
     "annas_local": "🗂 Anna's Catalog",
     "forcoder": "💻 forcoder.net",
+    "ebookhunter": "📗 ebook-hunter",
+    "oceanofpdf": "🌊 OceanofPDF",
+    "scanlibs": "📘 scanlibs.com",
+    "coderprog": "📘 coderprog.com",
+    "freemagazines": "📰 Free Magazines",
+    "getcomics": "🦸 GetComics",
     "gutendex": "📖 Gutenberg",
     "openlibrary": "🏛 Open Library (catalog)",
+}
+
+_EXTRA_SOURCE_LABELS = {
+    "ebookhunter": "ebook-hunter",
+    "oceanofpdf": "OceanofPDF",
+    "scanlibs": "scanlibs.com",
+    "coderprog": "coderprog.com",
+    "freemagazines": "Free Magazines",
+    "getcomics": "GetComics",
 }
 
 
@@ -269,6 +285,14 @@ def _state_note(state, display) -> str:
         parts.append("forcoder.net protected by Cloudflare")
     elif forcoder_status and forcoder_status != "ok":
         parts.append("forcoder.net unreachable")
+    extra_statuses = state.get("extra_source_status")
+    if isinstance(extra_statuses, dict):
+        for key, label in _EXTRA_SOURCE_LABELS.items():
+            status = str(extra_statuses.get(key) or "").lower()
+            if status == "protected":
+                parts.append(f"{label} protected by Cloudflare")
+            elif status and status != "ok":
+                parts.append(f"{label} unreachable")
     return " · ".join(parts)
 
 
@@ -499,13 +523,22 @@ async def _execute_search(update, context, query):
         logger.warning(f"Could not show searching status: {exc}")
         sent_message = None
 
+    call_specs = [
+        ("libgen", data_fetcher.libgen_search_books),
+        ("annas", data_fetcher.annas_search_books),
+        ("gutendex", data_fetcher.gutendex_search_books),
+        ("openlibrary", data_fetcher.openlibrary_search_books),
+        ("local_catalog", local_catalog.search_local_catalog),
+        ("forcoder", data_fetcher.forcoder_search_books),
+        ("ebookhunter", data_fetcher.ebookhunter_search_books),
+        ("oceanofpdf", data_fetcher.oceanofpdf_search_books),
+        ("scanlibs", data_fetcher.scanlibs_search_books),
+        ("coderprog", data_fetcher.coderprog_search_books),
+        ("freemagazines", data_fetcher.freemagazines_search_books),
+        ("getcomics", data_fetcher.getcomics_search_books),
+    ]
     outcomes = await asyncio.gather(
-        asyncio.to_thread(data_fetcher.libgen_search_books, query, preferred_format),
-        asyncio.to_thread(data_fetcher.annas_search_books, query, preferred_format),
-        asyncio.to_thread(data_fetcher.gutendex_search_books, query, preferred_format),
-        asyncio.to_thread(data_fetcher.openlibrary_search_books, query, preferred_format),
-        asyncio.to_thread(local_catalog.search_local_catalog, query, preferred_format),
-        asyncio.to_thread(data_fetcher.forcoder_search_books, query, preferred_format),
+        *(asyncio.to_thread(fn, query, preferred_format) for _key, fn in call_specs),
         return_exceptions=True,
     )
 
@@ -516,12 +549,15 @@ async def _execute_search(update, context, query):
             return {"results": [], "status": "unavailable"}
         return _normalize_fetch_result(value)
 
-    libgen_data = outcome_at(0)
-    annas_data = outcome_at(1)
-    gutendex_data = outcome_at(2)
-    openlibrary_data = outcome_at(3)
-    local_data = outcome_at(4)
-    forcoder_data = outcome_at(5)
+    data_by_key = {
+        key: outcome_at(index) for index, (key, _fn) in enumerate(call_specs)
+    }
+    libgen_data = data_by_key["libgen"]
+    annas_data = data_by_key["annas"]
+    gutendex_data = data_by_key["gutendex"]
+    openlibrary_data = data_by_key["openlibrary"]
+    local_data = data_by_key["local_catalog"]
+    forcoder_data = data_by_key["forcoder"]
 
     rank_query = str(libgen_data.get("resolved_title") or query)
     primary_raw = []
@@ -531,6 +567,8 @@ async def _execute_search(update, context, query):
     primary_raw.extend(local_data.get("results") or [])
     primary_raw.extend(annas_data.get("results") or [])
     primary_raw.extend(forcoder_data.get("results") or [])
+    for extra_key in _EXTRA_SOURCE_LABELS:
+        primary_raw.extend(data_by_key[extra_key].get("results") or [])
     primary_raw.extend(gutendex_data.get("results") or [])
     primary = ranking.sort_results(ranking.dedupe_books(primary_raw), rank_query, sort_by)
     catalog = ranking.sort_results(list(openlibrary_data.get("results") or []), rank_query, sort_by)
@@ -576,6 +614,14 @@ async def _execute_search(update, context, query):
             note_parts.append("forcoder.net protected by Cloudflare")
         elif str(forcoder_data.get("status") or "").lower() not in ("ok", ""):
             note_parts.append("forcoder.net unreachable")
+        for extra_key, label in _EXTRA_SOURCE_LABELS.items():
+            extra_status = str(
+                data_by_key[extra_key].get("status") or ""
+            ).lower()
+            if extra_status == "protected":
+                note_parts.append(f"{label} protected by Cloudflare")
+            elif extra_status and extra_status != "ok":
+                note_parts.append(f"{label} unreachable")
     note = " · ".join(note_parts)
 
     forcoder_search_url = str(forcoder_data.get("search_url") or "").strip()
@@ -604,6 +650,9 @@ async def _execute_search(update, context, query):
         "openlibrary_status": openlibrary_data.get("status"),
         "annas_local_status": local_data.get("status"),
         "local_catalog_status": local_data.get("status"),
+        "extra_source_status": {
+            key: data_by_key[key].get("status") for key in _EXTRA_SOURCE_LABELS
+        },
         "note": note,
     }
     searches[sid] = search_state
@@ -658,7 +707,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     welcome = (
         "👋 Welcome to <b>Archivia</b>!\n\n"
         "I search books by title, author, or ISBN across LibGen, "
-        "Anna's Archive, forcoder.net, Project Gutenberg, and Open Library.\n\n"
+        "Anna's Archive, forcoder.net, ebook-hunter, OceanofPDF, scanlibs, "
+        "coderprog, Free Magazines, GetComics, Project Gutenberg, and Open Library.\n\n"
         f"Your profile: format <b>{_esc(fmt_text)}</b>, sort <b>{_esc(sort_by)}</b>.\n\n"
         "Commands:\n"
         "• <code>/profile</code> — set format (ALL / PDF+EPUB / PDF / EPUB / MOBI) and sort order\n"
@@ -733,6 +783,9 @@ def _build_status_text(snapshot, tor_ok, catalog_stats=None) -> str:
         lines.append("<b>🗂 Local catalog:</b> not imported yet — run import_catalog.py")
     tor_text = "✅ OK via Tor" if tor_ok else "❌ unavailable"
     lines.append(f"<b>Tor:</b> {tor_text}")
+    doh_text = "✅ enabled" if getattr(config, "DOH_ENABLED", True) else "disabled"
+    lines.append(f"<b>🌐 DoH proxy:</b> {doh_text}")
+    lines.append(f"<b>🔑 Captcha solver:</b> {_esc(captcha_solver.describe_status())}")
     sources = snapshot.get("sources") or {}
     if isinstance(sources, dict) and sources:
         rendered_sources = ", ".join(

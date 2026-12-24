@@ -1,10 +1,18 @@
 # Archivia 📚
 
-**Archivia** is a Telegram bot to search and download books by title, author, or ISBN. It queries multiple catalogs concurrently — LibGen, Anna's Archive, forcoder.net, Project Gutenberg (via Gutendex), and Open Library — ranks downloadable results by relevance, and sends LibGen/Gutenberg files directly as Telegram documents.
+**Archivia** is a Telegram bot to search and download books by title, author, or ISBN. It queries multiple catalogs concurrently — LibGen, Anna's Archive, forcoder.net, ebook-hunter.org, OceanofPDF, scanlibs.com, coderprog.com, Free Magazines, GetComics, Project Gutenberg (via Gutendex), and Open Library — ranks downloadable results by relevance, and sends files directly as Telegram documents.
 
 ## Features
 
-- 🔍 **Search concurrently** across LibGen (non-fiction + fiction), Anna's Archive, forcoder.net, Gutendex, and Open Library.
+- 🔍 **Search concurrently** across LibGen (non-fiction + fiction), Anna's Archive, forcoder.net, ebook-hunter.org, OceanofPDF, scanlibs.com, coderprog.com, Free Magazines, GetComics, Gutendex, and Open Library.
+- 📚 **Megathread sources with automatic downloads** (all from the r/Piracy books megathread):
+  - **ebook-hunter.org** (`ebookhunter_search_books`) — direct search; downloads resolve the book page's `tiny-files.com` link and submit its form automatically (hCaptcha solved via `CAPTCHA_SOLVER_API_KEY` when configured).
+  - **OceanofPDF** (`oceanofpdf_search_books`) — Cloudflare-fronted, searched through FlareSolverr with a DoH-resolving proxy (the ISP transparently hijacks DNS for this domain); downloads submit the page's `Fetching_Resource.php` form and follow the signed `fs*.oceanofpdf.com` URL embedded in the verification page — no human step.
+  - **scanlibs.com** and **coderprog.com** (`scanlibs_search_books` / `coderprog_search_books`) — same WordPress engine as forcoder, searched through FlareSolverr; downloads reuse the solver cookies to call the `admin-ajax.php` `captcha` action with an hCaptcha token.
+  - **Free Magazines** (`freemagazines.top`, `freemagazines_search_books`) — direct search; downloads follow the `easyupload.us` preview page, create a download token via its CSRF JSON endpoint and stream the PDF (no captcha).
+  - **GetComics** (`getcomics.org`, `getcomics_search_books`) — direct search; downloads resolve the `DOWNLOAD NOW` `/dls/` redirector to the direct file host (no captcha).
+  - **DoH proxy** (`doh_proxy.py`) — a tiny local HTTP CONNECT proxy that resolves hostnames via DNS-over-HTTPS, bypassing this host's DNS hijack (which returns a court block page for several of these domains) without touching system DNS. Used by the OceanofPDF FlareSolverr session and available to requests via `doh_proxy.proxies()`.
+  - **Captcha solver** (`captcha_solver.py`) — optional 2Captcha-compatible API client (`CAPTCHA_SOLVER_API_KEY`, `CAPTCHA_SOLVER_URL`) for hCaptcha/reCAPTCHA/Turnstile gates on ebook-hunter/scanlibs/coderprog downloads. Without a key, those sources still search and show results; the download button explains how to enable automatic captcha solving instead of failing silently.
 - 💻 **forcoder.net** (`data_fetcher.forcoder_search_books`): searches the Cloudflare-fronted WordPress catalog via the shared FlareSolverr instance (session-reusing, direct egress with an empty per-request proxy so Tor isn't blocked), parses search cards into title/year/formats/size/ISBN results, filters out video courses and non-book posts, and returns **link-only** results (`💻 forcoder.net`) because download links require a browser captcha. Every results message also gets a `💻 Search on forcoder.net` URL button.
 - 🗂 **Local offline catalog** (`local_catalog.py`): a lightweight SQLite + FTS5 database (`CATALOG_DB`, default `/mnt/HDD_WD/archivia/catalog.db`) built from official Anna's Archive AAC metadata dumps (`zlib3_records`, `libgenli_records`, ...). Import with `./venv/bin/python import_catalog.py /mnt/HDD_WD/archivia/dumps/*.zst --formats pdf,epub,mobi --langs en,es` — dumps (`.jsonl`, `.jsonl.gz`, `.jsonl.zst`) are streamed line-by-line at low constant memory, never loaded whole into RAM. Local hits (`🗂 Anna's Catalog`) merge into search results (deduped by MD5, LibGen preferred) and download via LibGen by MD5 when mirrored. With no catalog imported, search is unaffected (zero overhead) and `/status` shows `not imported yet`.
 - 🎯 **Relevance ranking** (`ranking.py`): exact-title, ISBN, and token-coverage scoring with a newest-first tie-break, plus a `📅 Newest` sort mode. Title/author are normalized accent- and case-insensitively.
@@ -52,6 +60,11 @@
      FORCODER_BASE_URL=https://forcoder.net
      FLARE_SOLVERR_URL=http://127.0.0.1:8191/v1
      FLARE_SOLVERR_TIMEOUT_MS=45000
+     DOH_ENABLED=1
+     DOH_RESOLVER_URL=https://dns.google/resolve
+     CAPTCHA_SOLVER_API_KEY=
+     CAPTCHA_SOLVER_URL=https://2captcha.com
+     CAPTCHA_SOLVER_TIMEOUT=180
      ```
 
 4. Tor is required for Anna's Archive and LibGen traffic from networks that block those domains:
@@ -78,7 +91,9 @@
 | `bot.py` | Telegram handlers, HTML rendering, pagination, profile/status UI |
 | `config.py` | `.env` loading and shared constants |
 | `domain_resolver.py` | Dynamic Anna's Archive / LibGen domain discovery, status ranking, phishing blocklist |
-| `data_fetcher.py` | LibGen, Anna's Archive, forcoder.net (via FlareSolverr), Gutendex, and Open Library search + file downloads (thread-local Tor/direct sessions, explicit timeouts) |
+| `data_fetcher.py` | LibGen, Anna's Archive, forcoder.net, ebook-hunter, OceanofPDF, scanlibs, coderprog, Free Magazines, GetComics (via FlareSolverr/DoH as needed), Gutendex, and Open Library search + file downloads (thread-local Tor/direct sessions, explicit timeouts) |
+| `doh_proxy.py` | Local DNS-over-HTTPS resolving HTTP proxy for ISP-DNS-hijacked domains |
+| `captcha_solver.py` | Optional 2Captcha-compatible client for hCaptcha/reCAPTCHA/Turnstile download gates |
 | `ranking.py` | Pure relevance scoring, sorting, and deduplication |
 | `profile_store.py` | Per-user format/sort persistence in SQLite |
 | `local_catalog.py` | Offline Anna's Archive metadata catalog: SQLite + FTS5 (external-content over `books`), streaming `.jsonl`/`.gz`/`.zst` importer, ISBN/FTS search |
