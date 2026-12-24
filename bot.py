@@ -153,6 +153,7 @@ _SOURCE_LABELS = {
     "libgen": "📚 LibGen",
     "annas": "🌐 Anna's Archive",
     "annas_local": "🗂 Anna's Catalog",
+    "forcoder": "💻 forcoder.net",
     "gutendex": "📖 Gutenberg",
     "openlibrary": "🏛 Open Library (catalog)",
 }
@@ -230,6 +231,19 @@ def _annas_url_and_domain(state):
     return url, domain
 
 
+def _forcoder_search_url(state) -> str:
+    url = str(state.get("forcoder_search_url") or "").strip()
+    if url:
+        return url
+    query = str(state.get("query") or state.get("q") or "").strip()
+    if not query:
+        return ""
+    try:
+        return data_fetcher.build_forcoder_search_url(query)
+    except Exception:
+        return ""
+
+
 def _state_note(state, display) -> str:
     explicit = state.get("note") or state.get("status_note") or state.get("footer_note") or ""
     if explicit:
@@ -239,16 +253,22 @@ def _state_note(state, display) -> str:
     parts = []
     libgen_status = str(state.get("libgen_status") or "").lower()
     annas_status = str(state.get("annas_status") or "").lower()
+    forcoder_status = str(state.get("forcoder_status") or "").lower()
     statuses = state.get("statuses")
     if isinstance(statuses, dict):
         libgen_status = libgen_status or str(statuses.get("libgen") or "").lower()
         annas_status = annas_status or str(statuses.get("annas") or "").lower()
+        forcoder_status = forcoder_status or str(statuses.get("forcoder") or "").lower()
     if libgen_status and libgen_status != "ok":
         parts.append("LibGen mirrors unreachable")
     if annas_status == "protected":
         parts.append("Anna's Archive protected by DDoS-Guard")
     elif annas_status and annas_status != "ok":
         parts.append("Anna's Archive unreachable")
+    if forcoder_status == "protected":
+        parts.append("forcoder.net protected by Cloudflare")
+    elif forcoder_status and forcoder_status != "ok":
+        parts.append("forcoder.net unreachable")
     return " · ".join(parts)
 
 
@@ -381,6 +401,12 @@ def render_search_page(search_state: dict, page: int):
             )
         ])
 
+    forcoder_url = _forcoder_search_url(state)
+    if forcoder_url:
+        keyboard_rows.append([
+            InlineKeyboardButton("💻 Search on forcoder.net", url=forcoder_url)
+        ])
+
     return text, InlineKeyboardMarkup(keyboard_rows)
 
 
@@ -479,6 +505,7 @@ async def _execute_search(update, context, query):
         asyncio.to_thread(data_fetcher.gutendex_search_books, query, preferred_format),
         asyncio.to_thread(data_fetcher.openlibrary_search_books, query, preferred_format),
         asyncio.to_thread(local_catalog.search_local_catalog, query, preferred_format),
+        asyncio.to_thread(data_fetcher.forcoder_search_books, query, preferred_format),
         return_exceptions=True,
     )
 
@@ -494,6 +521,7 @@ async def _execute_search(update, context, query):
     gutendex_data = outcome_at(2)
     openlibrary_data = outcome_at(3)
     local_data = outcome_at(4)
+    forcoder_data = outcome_at(5)
 
     rank_query = str(libgen_data.get("resolved_title") or query)
     primary_raw = []
@@ -502,6 +530,7 @@ async def _execute_search(update, context, query):
     # same MD5 appears in both (first entry wins on a quality tie).
     primary_raw.extend(local_data.get("results") or [])
     primary_raw.extend(annas_data.get("results") or [])
+    primary_raw.extend(forcoder_data.get("results") or [])
     primary_raw.extend(gutendex_data.get("results") or [])
     primary = ranking.sort_results(ranking.dedupe_books(primary_raw), rank_query, sort_by)
     catalog = ranking.sort_results(list(openlibrary_data.get("results") or []), rank_query, sort_by)
@@ -543,7 +572,18 @@ async def _execute_search(update, context, query):
             note_parts.append("Anna's Archive protected by DDoS-Guard")
         elif str(annas_data.get("status") or "").lower() not in ("ok", ""):
             note_parts.append("Anna's Archive unreachable")
+        if str(forcoder_data.get("status") or "").lower() == "protected":
+            note_parts.append("forcoder.net protected by Cloudflare")
+        elif str(forcoder_data.get("status") or "").lower() not in ("ok", ""):
+            note_parts.append("forcoder.net unreachable")
     note = " · ".join(note_parts)
+
+    forcoder_search_url = str(forcoder_data.get("search_url") or "").strip()
+    if not forcoder_search_url:
+        try:
+            forcoder_search_url = data_fetcher.build_forcoder_search_url(query)
+        except Exception:
+            forcoder_search_url = ""
 
     search_state = {
         "sid": sid,
@@ -556,8 +596,10 @@ async def _execute_search(update, context, query):
         "format": preferred_format,
         "annas_search_url": annas_search_url,
         "annas_domain": annas_domain,
+        "forcoder_search_url": forcoder_search_url,
         "libgen_status": libgen_data.get("status"),
         "annas_status": annas_data.get("status"),
+        "forcoder_status": forcoder_data.get("status"),
         "gutendex_status": gutendex_data.get("status"),
         "openlibrary_status": openlibrary_data.get("status"),
         "annas_local_status": local_data.get("status"),
@@ -616,7 +658,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     welcome = (
         "👋 Welcome to <b>Archivia</b>!\n\n"
         "I search books by title, author, or ISBN across LibGen, "
-        "Anna's Archive, Project Gutenberg, and Open Library.\n\n"
+        "Anna's Archive, forcoder.net, Project Gutenberg, and Open Library.\n\n"
         f"Your profile: format <b>{_esc(fmt_text)}</b>, sort <b>{_esc(sort_by)}</b>.\n\n"
         "Commands:\n"
         "• <code>/profile</code> — set format (ALL / PDF+EPUB / PDF / EPUB / MOBI) and sort order\n"

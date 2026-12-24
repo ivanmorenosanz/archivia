@@ -16,6 +16,11 @@ DOMAIN_CACHE_TTL = int(os.getenv("DOMAIN_CACHE_TTL") or str(6 * 3600))
 BOOKS_DIR = (os.getenv("BOOKS_DIR") or "/mnt/HDD_WD/Media/Books").strip()
 CATALOG_DB = (os.getenv("CATALOG_DB") or "/mnt/HDD_WD/archivia/catalog.db").strip()
 MAX_DOWNLOAD_BYTES = int(os.getenv("MAX_DOWNLOAD_BYTES") or str(2 * 1024 * 1024 * 1024))
+FORCODER_BASE_URL = (os.getenv("FORCODER_BASE_URL") or "https://forcoder.net").strip().rstrip("/")
+FLARE_SOLVERR_URL = (
+    os.getenv("FLARE_SOLVERR_URL") or "http://127.0.0.1:8191/v1"
+).strip()
+FLARE_SOLVERR_TIMEOUT_MS = int(os.getenv("FLARE_SOLVERR_TIMEOUT_MS") or "45000")
 TELEGRAM_API_BASE_URL = (os.getenv("TELEGRAM_API_BASE_URL") or "").strip()
 TELEGRAM_LOCAL_MODE = (os.getenv("TELEGRAM_LOCAL_MODE") or "").strip().lower() in (
     "1",

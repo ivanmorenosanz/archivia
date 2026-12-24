@@ -648,6 +648,115 @@ class TestAnnasSearch(unittest.TestCase):
         self.assertEqual(result["results"][0]["extension"], "MOBI")
 
 
+class TestForcoderSearch(unittest.TestCase):
+    HTML = (
+        '<div class="posts">'
+        '<article class="latestPost excerpt">'
+        '<header><h2 class="title front-view-title">'
+        '<a href="https://forcoder.net/picking-pico/">Picking the Pico</a>'
+        '</h2><div class="post-info"><span class="thetime date updated">'
+        '<span>December 24, 2026</span></span></div></header>'
+        '<div class="front-view-content full-post">'
+        '<p style="text-align:center;">English | 2026 | ISBN: 9781806380039 | '
+        '334 Pages | PDF, EPUB | 363 MB</p></div>'
+        '</article>'
+        '<article class="latestPost excerpt">'
+        '<header><h2 class="title front-view-title">'
+        '<a href="/python-cybersecurity/">Introduction to Python for Cybersecurity</a>'
+        '</h2></header>'
+        '<div class="front-view-content full-post">'
+        '<p>English | 2027 | ISBN: 9798994775509 | 214 Pages | EPUB | 12 MB</p>'
+        '</div></article>'
+        '<article class="latestPost excerpt">'
+        '<header><h2 class="title front-view-title">'
+        '<a href="https://forcoder.net/learn-ai-coding-course/">Learn AI Coding</a>'
+        '</h2></header>'
+        '<div class="front-view-content full-post">'
+        '<p>English | MP4 | AVC 1920×1080 | AAC 44KHz 2ch | 3 Lessons (1h 5m) | 536 MB</p>'
+        '</div></article>'
+        '</div>'
+    )
+
+    def test_build_forcoder_search_url(self):
+        self.assertEqual(
+            data_fetcher.build_forcoder_search_url("clean code"),
+            "https://forcoder.net/?s=clean+code",
+        )
+        self.assertEqual(
+            data_fetcher.build_forcoder_search_url("C++ & Rust", "https://mirror.example/"),
+            "https://mirror.example/?s=C%2B%2B+%26+Rust",
+        )
+
+    def test_parse_results_metadata_and_skips_courses(self):
+        from bs4 import BeautifulSoup
+        soup = BeautifulSoup(self.HTML, "html.parser")
+        results = data_fetcher.parse_forcoder_results(soup, "https://forcoder.net/?s=python")
+        self.assertEqual(len(results), 2)
+        first = results[0]
+        self.assertEqual(first["title"], "Picking the Pico")
+        self.assertEqual(first["url"], "https://forcoder.net/picking-pico/")
+        self.assertEqual(first["year"], "2026")
+        self.assertEqual(first["extension"], "PDF, EPUB")
+        self.assertEqual(first["size"], "363 MB")
+        self.assertEqual(first["size_bytes"], 363 * 1024 * 1024)
+        self.assertEqual(first["isbn"], "9781806380039")
+        self.assertEqual(first["source"], "forcoder")
+        self.assertFalse(first["downloadable"])
+        second = results[1]
+        self.assertEqual(second["url"], "https://forcoder.net/python-cybersecurity/")
+        self.assertEqual(second["extension"], "EPUB")
+
+    def test_parse_applies_preferred_format_filter(self):
+        from bs4 import BeautifulSoup
+        soup = BeautifulSoup(self.HTML, "html.parser")
+        pdf_results = data_fetcher.parse_forcoder_results(soup, preferred_format="PDF")
+        self.assertEqual(len(pdf_results), 1)
+        self.assertEqual(pdf_results[0]["title"], "Picking the Pico")
+        self.assertEqual(pdf_results[0]["extension"], "PDF")
+        mobi_results = data_fetcher.parse_forcoder_results(soup, preferred_format="MOBI")
+        self.assertEqual(mobi_results, [])
+
+    def test_search_ok_via_flaresolverr_session(self):
+        data_fetcher._forcoder_session_ready = False
+        calls = []
+
+        def fake_post(payload, timeout):
+            calls.append(payload)
+            if payload["cmd"] == "sessions.create":
+                return {"status": "ok"}
+            self.assertEqual(payload["cmd"], "request.get")
+            self.assertEqual(payload["session"], data_fetcher._FORCODER_SESSION)
+            return {"status": "ok", "solution": {"status": 200, "response": self.HTML}}
+
+        with mock.patch.object(data_fetcher, "_forcoder_flare_post", side_effect=fake_post):
+            result = data_fetcher.forcoder_search_books("python", "ALL")
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["domain"], "forcoder.net")
+        self.assertEqual(result["search_url"], "https://forcoder.net/?s=python")
+        self.assertEqual(len(result["results"]), 2)
+        create_calls = [c for c in calls if c["cmd"] == "sessions.create"]
+        self.assertEqual(create_calls[0]["proxy"], {"url": ""})
+        self.assertTrue(any(c["cmd"] == "request.get" and c["url"] == "https://forcoder.net/?s=python" for c in calls))
+        data_fetcher._forcoder_session_ready = False
+
+    def test_search_returns_protected_on_challenge(self):
+        with mock.patch.object(
+            data_fetcher, "_forcoder_fetch_html", side_effect=data_fetcher.ForcoderBlocked("challenge")
+        ):
+            result = data_fetcher.forcoder_search_books("Dune", None)
+        self.assertEqual(result["status"], "protected")
+        self.assertEqual(result["results"], [])
+        self.assertEqual(result["search_url"], "https://forcoder.net/?s=Dune")
+
+    def test_search_returns_unavailable_on_error(self):
+        with mock.patch.object(
+            data_fetcher, "_forcoder_fetch_html", side_effect=RuntimeError("connection refused")
+        ):
+            result = data_fetcher.forcoder_search_books("Dune", None)
+        self.assertEqual(result["status"], "unavailable")
+        self.assertEqual(result["results"], [])
+
+
 class TestGutendexAndOpenLibrary(unittest.TestCase):
     def test_gutendex_picks_epub_for_all(self):
         payload = {"results": [{
@@ -845,16 +954,35 @@ class TestBotRendering(unittest.TestCase):
     def test_annas_url_button(self):
         books = [make_book(1)]
         _t, markup = bot.render_search_page(make_state(books), 0)
+        annas_buttons = [
+            b for b in all_buttons(markup)
+            if b.url == "https://annas-archive.pk/search?q=Dune"
+        ]
+        self.assertEqual(len(annas_buttons), 1)
+        self.assertIn("🌐 Search on Anna's Archive (annas-archive.pk)", annas_buttons[0].text)
+
+    def test_forcoder_url_button(self):
+        books = [make_book(1)]
+        _t, markup = bot.render_search_page(make_state(books), 0)
         last_row = markup.inline_keyboard[-1]
         self.assertEqual(len(last_row), 1)
-        self.assertEqual(last_row[0].url, "https://annas-archive.pk/search?q=Dune")
-        self.assertIn("🌐 Search on Anna's Archive (annas-archive.pk)", last_row[0].text)
+        self.assertEqual(last_row[0].url, "https://forcoder.net/?s=Dune")
+        self.assertIn("forcoder.net", last_row[0].text)
+
+    def test_forcoder_status_note_when_empty(self):
+        state = make_state([], query="Dune", forcoder_status="protected")
+        text, _markup = bot.render_search_page(state, 0)
+        self.assertIn("forcoder.net protected by Cloudflare", text)
 
     def test_annas_domain_derived_from_url(self):
         state = make_state([make_book(1)])
         del state["annas_domain"]
         _t, markup = bot.render_search_page(state, 0)
-        self.assertIn("annas-archive.pk", markup.inline_keyboard[-1][0].text)
+        annas_buttons = [
+            b for b in all_buttons(markup)
+            if b.url == "https://annas-archive.pk/search?q=Dune"
+        ]
+        self.assertIn("annas-archive.pk", annas_buttons[0].text)
 
     def test_empty_results(self):
         text, markup = bot.render_search_page(make_state([], libgen_status="unavailable", annas_status="protected"), 0)
@@ -1056,6 +1184,7 @@ class TestBotMessageFlow(unittest.IsolatedAsyncioTestCase):
              mock.patch.object(bot.data_fetcher, "libgen_search_books", return_value={"results": [book], "domain": "libgen.li", "status": "ok"}), \
              mock.patch.object(bot.data_fetcher, "annas_search_books", return_value={"results": [], "domain": "annas-archive.pk", "status": "protected", "search_url": "https://annas-archive.pk/search?q=Dune"}), \
              mock.patch.object(bot.data_fetcher, "gutendex_search_books", return_value={"results": [], "status": "ok"}), \
+             mock.patch.object(bot.data_fetcher, "forcoder_search_books", return_value={"results": [], "status": "ok", "search_url": "https://forcoder.net/?s=Dune"}), \
              mock.patch.object(bot.data_fetcher, "openlibrary_search_books", return_value={"results": [], "status": "ok"}):
             await bot.handle_callback(update, context)
         self.assertEqual(update.callback_query.answer.await_count, 1)
@@ -1075,6 +1204,7 @@ class TestBotMessageFlow(unittest.IsolatedAsyncioTestCase):
              mock.patch.object(bot.data_fetcher, "libgen_search_books", return_value={"results": [book], "domain": "libgen.li", "status": "ok"}), \
              mock.patch.object(bot.data_fetcher, "annas_search_books", return_value={"results": [], "domain": "annas-archive.pk", "status": "protected", "search_url": "https://annas-archive.pk/search?q=Dune"}), \
              mock.patch.object(bot.data_fetcher, "gutendex_search_books", return_value={"results": [], "status": "ok"}), \
+             mock.patch.object(bot.data_fetcher, "forcoder_search_books", return_value={"results": [], "status": "ok", "search_url": "https://forcoder.net/?s=Dune"}), \
              mock.patch.object(bot.data_fetcher, "openlibrary_search_books", return_value={"results": [], "status": "ok"}):
             await bot.handle_message(update, context)
         # First reply is the searching status (escaped), then it is edited.
@@ -1085,6 +1215,41 @@ class TestBotMessageFlow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sent.edit_text.call_args.kwargs.get("parse_mode"), "HTML")
         sid = next(iter(context.user_data["searches"]))
         self.assertEqual(len(sid), 6)
+
+    async def test_search_merges_forcoder_result_as_link_only(self):
+        update, sent = self.make_message_update("Picking the Pico")
+        context = make_context()
+        forcoder_book = {
+            "title": "Picking the Pico", "author": "", "year": "2026",
+            "extension": "PDF, EPUB", "size": "363 MB",
+            "size_bytes": 363 * 1024 * 1024, "md5": "",
+            "url": "https://forcoder.net/picking-pico/", "download_url": "",
+            "source": "forcoder", "downloadable": False,
+        }
+        with mock.patch.object(bot.profile_store, "get_profile", return_value={"format": "ALL", "sort_by": "relevance"}), \
+             mock.patch.object(bot.data_fetcher, "libgen_search_books", return_value={"results": [], "status": "ok"}), \
+             mock.patch.object(bot.data_fetcher, "annas_search_books", return_value={"results": [], "status": "ok", "search_url": "https://annas-archive.pk/search?q=x"}), \
+             mock.patch.object(bot.data_fetcher, "gutendex_search_books", return_value={"results": [], "status": "ok"}), \
+             mock.patch.object(bot.data_fetcher, "openlibrary_search_books", return_value={"results": [], "status": "ok"}), \
+             mock.patch.object(bot.local_catalog, "search_local_catalog", return_value={"results": [], "status": "ok"}), \
+             mock.patch.object(bot.data_fetcher, "forcoder_search_books", return_value={
+                 "results": [forcoder_book], "status": "ok",
+                 "search_url": "https://forcoder.net/?s=Picking+the+Pico",
+             }):
+            await bot.handle_message(update, context)
+        state = next(iter(context.user_data["searches"].values()))
+        self.assertEqual(len(state["primary_results"]), 1)
+        self.assertEqual(state["primary_results"][0]["source"], "forcoder")
+        self.assertEqual(state["forcoder_status"], "ok")
+        self.assertEqual(state["forcoder_search_url"], "https://forcoder.net/?s=Picking+the+Pico")
+        edited_kwargs = sent.edit_text.call_args.kwargs
+        edited_text = sent.edit_text.call_args.args[0]
+        self.assertIn("forcoder.net", edited_text)
+        button_urls = [b.url for row in edited_kwargs["reply_markup"].inline_keyboard for b in row if b.url]
+        self.assertIn("https://forcoder.net/?s=Picking+the+Pico", button_urls)
+        # Link-only result: no download callback button is offered.
+        callback_data = [b.callback_data for row in edited_kwargs["reply_markup"].inline_keyboard for b in row]
+        self.assertFalse(any(str(c or "").startswith("dl:") for c in callback_data))
 
 
 class TestLocalCatalogExtract(unittest.TestCase):
@@ -1585,6 +1750,7 @@ class TestBotLocalCatalogSearchFlow(unittest.IsolatedAsyncioTestCase):
              mock.patch.object(bot.data_fetcher, "annas_search_books", return_value={"results": [], "domain": "annas-archive.pk", "status": "protected", "search_url": "https://annas-archive.pk/search?q=Dune"}), \
              mock.patch.object(bot.data_fetcher, "gutendex_search_books", return_value={"results": [], "status": "ok"}), \
              mock.patch.object(bot.data_fetcher, "openlibrary_search_books", return_value={"results": [], "status": "ok"}), \
+             mock.patch.object(bot.data_fetcher, "forcoder_search_books", return_value={"results": [], "status": "ok", "search_url": "https://forcoder.net/?s=Dune"}), \
              mock.patch.object(bot.local_catalog, "search_local_catalog", return_value={"results": [local_same_md5, local_unique], "status": "ok"}) as local_search:
             await bot.handle_message(update, context)
         local_search.assert_called_once_with("Dune", "ALL")

@@ -4,7 +4,7 @@ Read this before working on the repo.
 
 ## What it is
 
-**Archivia** is a Telegram bot to search books by title/author/ISBN and download them. Every search runs concurrently against LibGen, Anna's Archive, Project Gutenberg (Gutendex), and Open Library (catalog-only). Results are relevance-ranked and paginated (5 per page). Runs 24/7 as systemd unit `archivia`.
+**Archivia** is a Telegram bot to search books by title/author/ISBN and download them. Every search runs concurrently against LibGen, Anna's Archive, forcoder.net (link-only), Project Gutenberg (Gutendex), and Open Library (catalog-only). Results are relevance-ranked and paginated (5 per page). Runs 24/7 as systemd unit `archivia`.
 
 ## Stack
 
@@ -53,6 +53,14 @@ Domains rotate, so they are discovered, not hardcoded:
 - Streaming import only — never load a dump into RAM: `.zst` pipes through `zstd -dc -- <path>`, `.gz` via `gzip.open(..., errors="replace")`, plain text otherwise. `import_dump_file` upserts in batches (default 5000), skips malformed lines, optionally filters `--formats`/`--langs` (`en` matches `en`/`eng`/`english`). CLI: `./venv/bin/python import_catalog.py dumps/*.zst --formats pdf,epub,mobi --langs en,es [--db PATH] [--limit N] [--stats]`.
 - `search_local_catalog(query, preferred_format)`: if the DB file does not exist it returns `{"results": [], "status": "empty"}` immediately (zero overhead — safe before any import). ISBN queries hit `book_isbns` exactly; other queries build a sanitized FTS5 query (each token double-quoted so `C++`, `O'Reilly`, colons cannot break FTS5 syntax), AND first with an OR fallback for >2 tokens, preferred-format filtering with an available-formats fallback note. Results are standard-shape with `source="annas_local"` and `url=https://<primary-annas-domain>/md5/<md5>`.
 - Wiring: `bot._execute_search` runs the local search concurrently with the other sources and merges it into the primary results through `ranking.dedupe_books` (LibGen first, so a shared MD5 keeps the LibGen entry); badge `🗂 Anna's Catalog`. `/status` shows `🗂 Local catalog: N books (size)` or `not imported yet — run import_catalog.py`. `data_fetcher.download_book` dispatches `annas_local` + MD5 to `download_libgen_book` (LibGen mirror by MD5 first; the bot's error path surfaces the live Anna's `/md5/<md5>` link otherwise).
+
+## forcoder.net (data_fetcher.forcoder_search_books)
+
+- forcoder.net is a Cloudflare-fronted WordPress book/course catalog. Search is `GET https://forcoder.net/?s=<query>` (`build_forcoder_search_url`); cards are `article` elements with `h2.title a` and a `.front-view-content p` metadata line (`English | 2026 | ISBN: ... | 334 Pages | PDF, EPUB | 363 MB`).
+- Fetched through the host's shared FlareSolverr API (`FLARE_SOLVERR_URL`, default `http://127.0.0.1:8191/v1`). CRITICAL: the existing FlareSolverr container sets `PROXY_URL=http://127.0.0.1:8118` (Privoxy→Tor) for Jackett, and Cloudflare blocks Tor exits for this site (challenge never solves). `_forcoder_fetch_html` uses a persistent FlareSolverr session `archivia-forcoder` created with `"proxy": {"url": ""}`, which overrides the env proxy per request/ session so only forcoder traffic egresses directly from the host; the session keeps `cf_clearance`, so the first request takes ~12s and later searches <1s. Do NOT change the shared container's `PROXY_URL` (would break Jackett indexers); do NOT remove the empty-proxy override.
+- Parser `parse_forcoder_results(soup, page_url, preferred_format)`: skips video/course posts by requiring a recognized book format token (PDF/EPUB/MOBI/AZW3/...). `extension` joins the matched formats (e.g. `"PDF, EPUB"`); when the user has a preferred format (PDF/EPUB/MOBI/PDF+EPUB), only entries containing it are kept and `extension` shows the matched format(s). Extracts metadata year, ISBN/ISBNs, format list, size (`size_bytes` via `parse_size_bytes`), and detail-page URL. No author is available in search cards.
+- Results are **link-only** (`source="forcoder"`, `downloadable=False`): detail-page download links require a browser captcha ("Resolve the captcha to access the links!"), which the bot never attempts to solve. Clicking the title opens the book page. Every results message has a `💻 Search on forcoder.net` URL button appended after the Anna's Archive button.
+- Status handling: FlareSolverr connection failure / HTTP error → `unavailable`; unsolved challenge / "timeout after" → `protected` (no retry loop). `_forcoder_fetch_html` retries once with a fresh session when FlareSolverr restarted or dropped the session. Empty results add "forcoder.net protected by Cloudflare" / "forcoder.net unreachable" to the note.
 
 ## Ranking (ranking.py)
 

@@ -437,6 +437,242 @@ def annas_search_books(query: str, preferred_format=None) -> dict:
     }
 
 
+# ---------------------------------------------------------------------------
+# forcoder.net (Cloudflare-fronted WordPress book catalog, link-only results)
+# ---------------------------------------------------------------------------
+
+_FORCODER_BOOK_FORMATS = {
+    "PDF", "EPUB", "MOBI", "AZW3", "AZW", "DJVU", "CHM", "FB2", "RTF",
+    "TXT", "HTML", "CBZ", "CBR", "DOC", "DOCX",
+}
+_FORCODER_VIDEO_FORMATS = {"MP4", "MKV", "AVI", "MOV", "WMV", "FLV", "MP3", "M4V", "WEBM"}
+_FORCODER_SESSION = "archivia-forcoder"
+_forcoder_session_lock = threading.Lock()
+_forcoder_session_ready = False
+
+
+class ForcoderBlocked(Exception):
+    """Raised when forcoder.net cannot be read without solving a challenge."""
+
+
+def build_forcoder_search_url(query: str, base_url: str | None = None) -> str:
+    base = str(base_url or config.FORCODER_BASE_URL or "https://forcoder.net").strip().rstrip("/")
+    return f"{base}/?s={urllib.parse.quote_plus(str(query or ''))}"
+
+
+def _forcoder_flare_post(payload, timeout):
+    if not config.FLARE_SOLVERR_URL:
+        raise RuntimeError("FlareSolverr URL is not configured")
+    response = _get_direct_session().post(
+        config.FLARE_SOLVERR_URL, json=payload, timeout=timeout
+    )
+    data = response.json()
+    if not isinstance(data, dict):
+        raise RuntimeError("Invalid FlareSolverr response")
+    if data.get("status") != "ok":
+        raise RuntimeError(str(data.get("message") or "FlareSolverr request failed"))
+    return data
+
+
+def _forcoder_fetch_html(url: str) -> str:
+    """Fetch a forcoder.net page through the shared FlareSolverr instance.
+
+    FlareSolverr has PROXY_URL pointing at Privoxy/Tor for Jackett, which
+    Cloudflare blocks. Sending an explicit empty per-request proxy makes only
+    this lookup go out directly from the host; a persistent session keeps the
+    solved cf_clearance cookie so subsequent searches are fast.
+    """
+    global _forcoder_session_ready
+    max_ms = int(getattr(config, "FLARE_SOLVERR_TIMEOUT_MS", 45000) or 45000)
+    request_timeout = (5, max_ms / 1000.0 + 15)
+
+    with _forcoder_session_lock:
+        last_error = None
+        for _attempt in range(2):
+            try:
+                if not _forcoder_session_ready:
+                    try:
+                        _forcoder_flare_post(
+                            {"cmd": "sessions.destroy", "session": _FORCODER_SESSION},
+                            timeout=(3, 8),
+                        )
+                    except Exception:
+                        pass
+                    _forcoder_flare_post(
+                        {
+                            "cmd": "sessions.create",
+                            "session": _FORCODER_SESSION,
+                            "proxy": {"url": ""},
+                        },
+                        timeout=(5, 15),
+                    )
+                    _forcoder_session_ready = True
+
+                data = _forcoder_flare_post(
+                    {
+                        "cmd": "request.get",
+                        "session": _FORCODER_SESSION,
+                        "url": url,
+                        "maxTimeout": max_ms,
+                    },
+                    timeout=request_timeout,
+                )
+                solution = data.get("solution") or {}
+                status = solution.get("status")
+                html = solution.get("response") or ""
+                if is_challenge_page(status, html):
+                    raise ForcoderBlocked("Cloudflare challenge page")
+                if isinstance(status, int) and status >= 400:
+                    raise RuntimeError(f"forcoder.net returned HTTP {status}")
+                return html
+            except ForcoderBlocked:
+                _forcoder_session_ready = False
+                raise
+            except Exception as exc:
+                _forcoder_session_ready = False
+                message = str(exc)
+                lowered = message.lower()
+                if "challenge" in lowered or "timeout after" in lowered:
+                    raise ForcoderBlocked(message)
+                last_error = exc
+                # FlareSolverr may have restarted and dropped our session; retry once.
+        if last_error is not None:
+            raise last_error
+        raise RuntimeError("forcoder.net request failed")
+
+
+def _parse_forcoder_meta(meta_text, fallback_date_text=""):
+    year = ""
+    isbns = []
+    formats = []
+    size_text = ""
+    meta_text = str(meta_text or "").strip()
+    for raw_segment in re.split(r"\s*\|\s*", meta_text):
+        segment = raw_segment.strip()
+        if not segment:
+            continue
+        isbn_match = re.search(r"ISBN(?:-1[03])?\s*:?\s*([0-9Xx][0-9A-Za-z-]{8,16})", segment, re.I)
+        if isbn_match:
+            value = isbn_match.group(1).strip()
+            if value and value not in isbns:
+                isbns.append(value)
+            continue
+        if re.search(r"\bPages?\b", segment, re.I):
+            continue
+        if re.fullmatch(r"(?:19|20)\d{2}", segment):
+            year = segment
+            continue
+        size_match = re.fullmatch(r"([\d.]+\s*(?:KB|MB|GB|TB))", segment, re.I)
+        if size_match:
+            size_text = size_match.group(1).strip()
+            continue
+        tokens = [
+            token.strip().upper()
+            for token in re.split(r"[,/&]+", segment)
+            if token.strip()
+        ]
+        if any(token in _FORCODER_BOOK_FORMATS for token in tokens):
+            for token in tokens:
+                if token in _FORCODER_BOOK_FORMATS and token not in formats:
+                    formats.append(token)
+    if not year:
+        match = re.search(r"\b((?:19|20)\d{2})\b", str(fallback_date_text or ""))
+        if match:
+            year = match.group(1)
+    return year, isbns, formats, size_text
+
+
+def parse_forcoder_results(soup, page_url=None, preferred_format=None):
+    base = str(page_url or config.FORCODER_BASE_URL or "https://forcoder.net")
+    allowed = _allowed_formats(preferred_format)
+    cards = soup.select("article")
+    if not cards:
+        cards = soup.select(".latestPost, .post, .type-post")
+    results = []
+    seen_cards = set()
+    for card in cards:
+        card_id = id(card)
+        if card_id in seen_cards:
+            continue
+        seen_cards.add(card_id)
+        title_link = card.select_one(
+            "h2.title a, .title a, h2 a, h3 a, header a[rel='bookmark']"
+        )
+        if title_link is None:
+            continue
+        title = " ".join(title_link.get_text(" ", strip=True).split())
+        if not title:
+            title = str(title_link.get("title") or "").strip()
+        if not title:
+            continue
+        href = str(title_link.get("href") or "").strip()
+        url = urllib.parse.urljoin(base, href) if href else ""
+        meta_el = card.select_one(
+            ".front-view-content p, .entry p, .front-view-content, .entry"
+        )
+        meta_text = meta_el.get_text(" ", strip=True) if meta_el else ""
+        date_el = card.select_one(".thetime, .post-info, .date")
+        date_text = date_el.get_text(" ", strip=True) if date_el else ""
+        year, isbns, formats, size_text = _parse_forcoder_meta(meta_text, date_text)
+        if not formats:
+            # Courses and other non-book posts (MP4/AVC...) are not book results.
+            continue
+        if allowed is not None:
+            matched = [fmt for fmt in formats if fmt in allowed]
+            if not matched:
+                continue
+            shown_formats = matched
+        else:
+            shown_formats = formats
+        results.append({
+            "title": title,
+            "author": "",
+            "year": year,
+            "extension": ", ".join(shown_formats),
+            "size": size_text,
+            "size_bytes": parse_size_bytes(size_text) if size_text else None,
+            "md5": "",
+            "url": url,
+            "download_url": "",
+            "isbn": isbns[0] if isbns else "",
+            "isbns": isbns,
+            "source": "forcoder",
+            "downloadable": False,
+        })
+    return results
+
+
+def forcoder_search_books(query: str, preferred_format=None) -> dict:
+    search_url = build_forcoder_search_url(query)
+    try:
+        html = _forcoder_fetch_html(search_url)
+    except ForcoderBlocked as exc:
+        logger.warning(f"[forcoder] Protected by Cloudflare: {exc}")
+        return {
+            "results": [],
+            "status": "protected",
+            "search_url": search_url,
+            "domain": "forcoder.net",
+        }
+    except Exception as exc:
+        logger.warning(f"[forcoder] Search failed: {exc}")
+        return {
+            "results": [],
+            "status": "unavailable",
+            "search_url": search_url,
+            "domain": "forcoder.net",
+        }
+    soup = BeautifulSoup(html, "html.parser")
+    results = parse_forcoder_results(soup, search_url, preferred_format)
+    results = ranking.dedupe_books(results)
+    return {
+        "results": results,
+        "status": "ok",
+        "search_url": search_url,
+        "domain": "forcoder.net",
+    }
+
+
 def _parse_libgen_rows(soup, domain, seen=None):
     """Parse Libgen result rows WITHOUT dropping format variants.
 
